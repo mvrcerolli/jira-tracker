@@ -27,7 +27,8 @@ pub enum Msg {
     /// popup id, options cache key, result
     Options(u64, String, Res<(Vec<Opt>, TransMap)>),
     Me(Res<(String, String)>),
-    Applied { keys: Vec<String>, ok_keys: Vec<String>, edit: Edit, errs: Vec<String> },
+    /// how: path taken and time spent, shown in the status line
+    Applied { keys: Vec<String>, ok_keys: Vec<String>, edit: Edit, errs: Vec<String>, how: String },
 }
 
 /// Reference data shared by the filter panel and the edit popups.
@@ -795,7 +796,7 @@ impl App {
                     self.dirty = true;
                 }
             }
-            Msg::Applied { keys, ok_keys, edit, errs } => {
+            Msg::Applied { keys, ok_keys, edit, errs, how } => {
                 self.busy = false;
                 let ok = ok_keys.len();
                 self.apply_local(&ok_keys, &edit);
@@ -804,9 +805,9 @@ impl App {
                 }
                 self.status = if errs.is_empty() {
                     self.marked.clear();
-                    format!("Updated {ok} issue(s)")
+                    format!("Updated {ok} issue(s) · {how}")
                 } else {
-                    format!("Error: {ok} ok, {} failed — {}", errs.len(), errs.join(" | "))
+                    format!("Error: {ok} ok, {} failed ({how}) — {}", errs.len(), errs.join(" | "))
                 };
                 self.just_edited.extend(keys);
                 self.refresh_all();
@@ -1184,23 +1185,25 @@ impl App {
             PopKind::Sort => Edit::None,
         };
         self.spawn(move |c| {
+            let t0 = Instant::now();
+            let results = par_map(&targets, |key| match kind {
+                PopKind::Status => match trans.get(key).and_then(|m| m.get(&opt.value)) {
+                    Some(id) => c.transition(key, id),
+                    None => Err(anyhow::anyhow!("transition not available")),
+                },
+                PopKind::Assignee => c.assign(key, (!opt.value.is_empty()).then_some(opt.value.as_str())),
+                PopKind::Priority => c.set_priority(key, &opt.value),
+                PopKind::Sort => Ok(()),
+            });
             let (mut ok_keys, mut errs) = (vec![], vec![]);
-            for key in &targets {
-                let r = match kind {
-                    PopKind::Status => match trans.get(key).and_then(|m| m.get(&opt.value)) {
-                        Some(id) => c.transition(key, id),
-                        None => Err(anyhow::anyhow!("transition not available")),
-                    },
-                    PopKind::Assignee => c.assign(key, (!opt.value.is_empty()).then_some(opt.value.as_str())),
-                    PopKind::Priority => c.set_priority(key, &opt.value),
-                    PopKind::Sort => Ok(()),
-                };
+            for (key, r) in targets.iter().zip(results) {
                 match r {
                     Ok(()) => ok_keys.push(key.clone()),
                     Err(e) => errs.push(format!("{key}: {e}")),
                 }
             }
-            Msg::Applied { keys: targets, ok_keys, edit, errs }
+            let how = format!("{:.1}s", t0.elapsed().as_secs_f32());
+            Msg::Applied { keys: targets, ok_keys, edit, errs, how }
         });
     }
 
@@ -1484,6 +1487,18 @@ impl App {
     }
 }
 
+/// Run `f` on every item, 8 at a time, keeping order.
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(8) {
+        thread::scope(|sc| {
+            let hs: Vec<_> = chunk.iter().map(|x| sc.spawn(|| f(x))).collect();
+            out.extend(hs.into_iter().map(|h| h.join().expect("worker thread panicked")));
+        });
+    }
+    out
+}
+
 fn sel_step(state: &mut ListState, n: usize, d: isize) {
     if n == 0 {
         return;
@@ -1497,11 +1512,13 @@ fn load_options(c: &Client, kind: PopKind, targets: &[String]) -> anyhow::Result
     let opts = match kind {
         PopKind::Status => {
             // Offer target statuses (same names as the filter panel) reachable from every target issue.
+            // one request per issue, in parallel
+            let fetched = par_map(targets, |k| c.transitions(k));
             let mut common: Option<Vec<String>> = None;
-            for key in targets {
+            for (key, ts) in targets.iter().zip(fetched) {
                 let mut by_status: HashMap<String, String> = HashMap::new(); // target status -> transition id
                 let mut order = vec![];
-                for (id, _, to) in c.transitions(key)? {
+                for (id, _, to) in ts? {
                     if let std::collections::hash_map::Entry::Vacant(e) = by_status.entry(to.clone()) {
                         e.insert(id);
                         order.push(to);
