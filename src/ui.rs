@@ -166,6 +166,7 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
                 Col::Status => Cell::from(i.status.clone()).fg(cat_color(&i.cat)),
                 Col::Priority => Cell::from(i.priority.clone()).fg(prio_color(&i.priority)),
                 Col::Assignee => Cell::from(i.assignee.clone()),
+                Col::Reporter => Cell::from(i.reporter.clone()),
                 Col::Type => Cell::from(i.issuetype.clone()),
                 Col::Labels => label_cell(&app.view.sorted_labels(&i.labels)),
                 Col::Summary => Cell::from(i.summary.clone()),
@@ -209,7 +210,7 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
             Col::Pr => Constraint::Length(7),
             Col::Status => Constraint::Length(13),
             Col::Priority => Constraint::Length(8),
-            Col::Assignee => Constraint::Length(14),
+            Col::Assignee | Col::Reporter => Constraint::Length(14),
             Col::Type => Constraint::Length(10),
             Col::Labels => Constraint::Length(LABEL_W as u16),
             Col::Summary => Constraint::Min(15),
@@ -463,6 +464,7 @@ const HELP_RIGHT: &[HelpGroup] = &[
     ("View", &[
         ("C", "columns: order / show"),
         ("L", "label priority"),
+        ("e", "edit config (repos…)"),
     ]),
     ("Project", &[
         ("*", "pin / unpin"),
@@ -667,6 +669,15 @@ fn review_span(p: &Pr) -> Span<'static> {
     }
 }
 
+/// "4/5" colored by the rollup state; falls back to the symbol.
+fn checks_count(p: &Pr) -> Span<'static> {
+    if p.checks_total == 0 {
+        return checks_span(p.checks);
+    }
+    let s = checks_span(p.checks);
+    Span::styled(format!("{}/{}", p.checks_ok, p.checks_total), s.style)
+}
+
 fn checks_span(c: Checks) -> Span<'static> {
     match c {
         Checks::Pass => Span::styled("✓", Style::new().fg(Color::Green)),
@@ -708,7 +719,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                 Cell::from(p.title.clone()),
                 Cell::from(p.author.clone()),
                 Cell::from(review_span(p)),
-                Cell::from(checks_span(p.checks)),
+                Cell::from(checks_count(p)),
                 Cell::from(age(&p.created_at)).dark_gray(),
             ]);
             if linked { row.bold().bg(Color::Rgb(30, 45, 60)) } else { row }
@@ -728,7 +739,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
             Constraint::Min(15),
             Constraint::Length(12),
             Constraint::Length(8),
-            Constraint::Length(1),
+            Constraint::Length(prs.iter().map(|p| format!("{}/{}", p.checks_ok, p.checks_total).len()).max().unwrap_or(2).max(2) as u16),
             Constraint::Length(4),
         ],
     )

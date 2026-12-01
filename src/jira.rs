@@ -42,6 +42,8 @@ pub struct Issue {
     pub assignee_id: String,
     #[serde(default)]
     pub labels: Vec<String>,
+    #[serde(default)]
+    pub reporter: String,
 }
 
 // --- raw API shapes ---
@@ -71,6 +73,7 @@ struct RawFields {
     summary: Option<String>,
     status: Option<RawStatus>,
     assignee: Option<Named>,
+    reporter: Option<Named>,
     priority: Option<NameOnly>,
     updated: Option<String>,
     issuetype: Option<NameOnly>,
@@ -124,6 +127,7 @@ impl From<RawIssue> for Issue {
             priority: f.priority.map(|p| p.name).unwrap_or_default(),
             updated: f.updated.unwrap_or_default(),
             labels: f.labels,
+            reporter: f.reporter.map(|a| a.display_name).unwrap_or_else(|| "—".into()),
         }
     }
 }
@@ -224,7 +228,7 @@ impl Client {
         loop {
             let mut q = vec![
                 ("jql", jql.clone()),
-                ("fields", "summary,status,assignee,priority,updated,issuetype,labels".into()),
+                ("fields", "summary,status,assignee,reporter,priority,updated,issuetype,labels".into()),
                 ("maxResults", "100".into()),
             ];
             if let Some(t) = &token {

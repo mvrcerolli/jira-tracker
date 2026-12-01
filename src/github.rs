@@ -36,6 +36,11 @@ pub struct Pr {
     pub files: u64,
     pub review: Review,
     pub checks: Checks,
+    /// passed / total checks on the last commit
+    #[serde(default)]
+    pub checks_ok: u32,
+    #[serde(default)]
+    pub checks_total: u32,
     /// A review is requested from me (directly, not via team).
     pub wants_me: bool,
     /// I opened it.
@@ -63,7 +68,7 @@ query($owner: String!, $name: String!) {
         author { login }
         reviewDecision
         reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login } } } }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 0) { checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } }
       }
     }
   }
@@ -157,6 +162,17 @@ fn parse_pr(repo: &str, n: &Value, me: &str, known: &[String]) -> Pr {
         Some("PENDING") | Some("EXPECTED") => Checks::Pending,
         _ => Checks::None,
     };
+    let (mut checks_ok, mut checks_total) = (0u32, 0u32);
+    let ctx = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
+    for list in ["checkRunCountsByState", "statusContextCountsByState"] {
+        for c in ctx[list].as_array().into_iter().flatten() {
+            let k = c["count"].as_u64().unwrap_or(0) as u32;
+            checks_total += k;
+            if matches!(c["state"].as_str(), Some("SUCCESS" | "NEUTRAL" | "SKIPPED")) {
+                checks_ok += k;
+            }
+        }
+    }
     let issue = find_issue_key(&branch, known).or_else(|| find_issue_key(&title, known));
     Pr {
         repo: repo.to_string(),
@@ -174,6 +190,8 @@ fn parse_pr(repo: &str, n: &Value, me: &str, known: &[String]) -> Pr {
         title,
         review,
         checks,
+        checks_ok,
+        checks_total,
         wants_me,
         issue,
     }

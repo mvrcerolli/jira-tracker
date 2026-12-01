@@ -41,15 +41,16 @@ Press `?` inside jt for the full list.
 | `Enter` | show / hide issue detail |
 | `J`/`K` | scroll detail |
 | `o` | open issue / PR in browser |
-| `g` | show / hide pull requests (showing focuses them) |
+| `g` | focus pull requests; if already focused, hide them (shows them when hidden) |
 | `/` | text filter |
 | `f` | filters (status, assignee, priority, type, JQL), saved per project |
 | `t` | sort by column |
 | `C` | columns: reorder (`←`/`→` or `J`/`K`), show / hide (`Space`) |
 | `L` | label priority: reorder, hide labels |
+| `e` | edit the config in `$EDITOR` (add repos…); reloads on save |
 | `Space`, `Ctrl+a` | mark issue / all |
 | `s` / `a` / `p` | change status / assignee / priority (marked issues or selected) |
-| `z` | show / hide projects (showing focuses them) |
+| `z` | focus projects; if already focused, hide them (shows them when hidden) |
 | `c` | mark listed issues as seen (clears `◆`) |
 | `r` / `R` | refresh project + PRs / everything |
 | `Ctrl+c` | quit |

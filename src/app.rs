@@ -151,6 +151,8 @@ impl Popup {
 }
 
 pub struct App {
+    /// main loop: suspend the TUI and open the config in an editor
+    pub edit_config: bool,
     client: Client,
     tx: Sender<Msg>,
     pub projects: Vec<Project>,
@@ -210,6 +212,20 @@ pub struct App {
 }
 
 impl App {
+    /// Swap in a freshly loaded config and reload everything.
+    pub fn reload_config(&mut self, client: Client) {
+        self.gh = GitHub::new(client.config().github_token.clone()).expect("http client");
+        self.client = client;
+        self.prs.clear();
+        self.pr_errors.clear();
+        self.prs_fresh.clear();
+        self.details.clear();
+        self.fresh.clear();
+        self.fetch_projects();
+        self.refresh_all();
+        self.status = "Config reloaded".into();
+    }
+
     pub fn new(client: Client, tx: Sender<Msg>) -> Self {
         let gh_token = client.config().github_token.clone();
         let mut app = Self {
@@ -226,6 +242,7 @@ impl App {
             filter_opts_fresh: HashSet::new(),
             refs_fresh: HashSet::new(),
             dirty: false,
+            edit_config: false,
             last_save: Instant::now(),
             cache: Cache::default(),
             gh: GitHub::new(gh_token).expect("http client"),
@@ -357,7 +374,7 @@ impl App {
             .iter()
             .filter(|i| {
                 f.is_empty()
-                    || [&i.key, &i.summary, &i.status, &i.assignee, &i.priority, &i.issuetype]
+                    || [&i.key, &i.summary, &i.status, &i.assignee, &i.reporter, &i.priority, &i.issuetype]
                         .iter()
                         .any(|s| s.to_lowercase().contains(&f))
                     || i.labels.iter().any(|l| l.to_lowercase().contains(&f))
@@ -370,6 +387,7 @@ impl App {
                     .cmp(&(cat_rank(&b.cat), b.status.to_lowercase())),
                 Col::Priority => prio_rank(&a.priority).cmp(&prio_rank(&b.priority)),
                 Col::Assignee => a.assignee.to_lowercase().cmp(&b.assignee.to_lowercase()),
+                Col::Reporter => a.reporter.to_lowercase().cmp(&b.reporter.to_lowercase()),
                 Col::Type => a.issuetype.to_lowercase().cmp(&b.issuetype.to_lowercase()),
                 // most important label first when ascending
                 Col::Labels => self.view.label_key(&a.labels).cmp(&self.view.label_key(&b.labels)),
@@ -1300,6 +1318,8 @@ impl App {
             KeyCode::Char('g') => {
                 if !self.has_prs() {
                     self.status = "No GitHub repos for this project (see [github] in the config)".into();
+                } else if self.show_prs() && self.focus != Pane::Prs {
+                    self.focus = Pane::Prs;
                 } else {
                     self.cache.hide_prs = !self.cache.hide_prs;
                     self.dirty = true;
@@ -1316,6 +1336,9 @@ impl App {
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('*') => self.toggle_pin(),
             KeyCode::Char(c @ '1'..='9') => self.jump_pinned(c as usize - '1' as usize),
+            KeyCode::Char('z') if self.show_projects && self.focus != Pane::Projects => {
+                self.focus = Pane::Projects;
+            }
             KeyCode::Char('z') => {
                 self.show_projects = !self.show_projects;
                 if self.show_projects {
@@ -1373,6 +1396,7 @@ impl App {
                     self.fetch_prs(k);
                 }
             }
+            KeyCode::Char('e') => self.edit_config = true,
             KeyCode::Char('R') => {
                 self.details.clear();
                 self.fresh.clear();

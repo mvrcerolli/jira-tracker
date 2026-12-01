@@ -11,14 +11,15 @@ pub enum Col {
     Status,
     Priority,
     Assignee,
+    Reporter,
     Type,
     Labels,
     Summary,
 }
 
 impl Col {
-    pub const ALL: [Col; 8] =
-        [Col::Key, Col::Pr, Col::Status, Col::Priority, Col::Assignee, Col::Type, Col::Labels, Col::Summary];
+    pub const ALL: [Col; 9] =
+        [Col::Key, Col::Pr, Col::Status, Col::Priority, Col::Assignee, Col::Reporter, Col::Type, Col::Labels, Col::Summary];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -27,6 +28,7 @@ impl Col {
             Col::Status => "Status",
             Col::Priority => "Priority",
             Col::Assignee => "Assignee",
+            Col::Reporter => "Reporter",
             Col::Type => "Type",
             Col::Labels => "Labels",
             Col::Summary => "Summary",
