@@ -207,6 +207,9 @@ pub struct App {
     pub filter: String,
     pub filtering: bool,
     pub status: String,
+    /// the status last seen by `tick`, and when it appeared (plain notices fade out)
+    status_seen: String,
+    status_at: Instant,
     pub busy: bool,
     pub quit: bool,
 }
@@ -278,6 +281,8 @@ impl App {
             filter: String::new(),
             filtering: false,
             status: String::new(),
+            status_seen: String::new(),
+            status_at: Instant::now(),
             busy: false,
             quit: false,
         };
@@ -650,6 +655,17 @@ impl App {
         if matches!(self.focus, Pane::Issues | Pane::Prs) && self.focus != self.prev_list {
             if self.focus == Pane::Prs { self.select_pr_of_issue() } else { self.select_issue_of_pr() }
             self.prev_list = self.focus;
+        }
+        if self.status != self.status_seen {
+            self.status_seen = self.status.clone();
+            self.status_at = Instant::now();
+        } else if !self.status.is_empty()
+            && !self.busy
+            && !self.status.contains("rror")
+            && self.status_at.elapsed() > Duration::from_secs(6)
+        {
+            self.status.clear();
+            self.status_seen.clear();
         }
         let key = self.current_issue_key();
         if key != self.last_key {

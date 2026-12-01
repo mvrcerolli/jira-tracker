@@ -55,6 +55,7 @@ Press `?` inside jt for the full list.
 | `r` / `R` | refresh project + PRs / everything |
 | `Ctrl+c` | quit |
 
+- **Layout** follows the terminal width: columns size to their content and the least important ones give way to the summary; a narrow window shrinks the sidebar to project keys and moves the detail under the list. The footer shows the keys for the focused pane.
 - **◎ My work** (top of the sidebar): everything assigned to you across all projects.
 - **Cache:** jt opens instantly with the last data (`~/.cache/jt/cache.json`, `%LOCALAPPDATA%\jt\cache.json` on Windows) and refreshes in the background.
 - **Auto-refresh** every `refresh_minutes` (default 5). Issues new or changed since you last looked show `◆`; the sidebar shows `+N` per project. Moving the cursor onto an issue marks it seen.
