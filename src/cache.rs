@@ -5,8 +5,10 @@ use crate::github::Pr;
 use crate::jira::Detail;
 use crate::jira::{Issue, Project};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -29,10 +31,6 @@ pub struct Cache {
     pub projects: Vec<Project>,
     /// jql -> list (one entry per filter combination used)
     pub lists: HashMap<String, CachedList>,
-    /// issue key -> `updated` value when the user last looked at it
-    pub seen: HashMap<String, String>,
-    /// views whose issues have a "seen" baseline (avoids highlighting everything on first load)
-    pub baselined: HashSet<String>,
     /// view -> open pull requests
     pub prs: HashMap<String, Vec<Pr>>,
     /// filter panel choices per view
@@ -84,23 +82,42 @@ pub fn load(base_url: &str) -> Cache {
     c
 }
 
-pub fn save(c: &mut Cache) {
+/// Sequence number of the newest save; older writes still waiting are skipped.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Held while writing; holds the sequence number last written.
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+
+/// Save the cache. It is serialized here and written on a background thread, so the UI
+/// never waits on the disk, unless `wait` (on quit).
+pub fn save(c: &mut Cache, wait: bool) {
     if c.lists.len() > MAX_LISTS {
         let mut ats: Vec<u64> = c.lists.values().map(|l| l.at).collect();
         ats.sort_unstable_by(|a, b| b.cmp(a));
         let cutoff = ats[MAX_LISTS - 1];
         c.lists.retain(|_, l| l.at >= cutoff);
     }
-    let p = path();
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    if let Ok(b) = serde_json::to_vec(c) {
+    let Ok(b) = serde_json::to_vec(c) else { return };
+    let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let write = move || {
+        let mut last = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        if *last > seq {
+            return; // a newer save already landed
+        }
+        let p = path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         // write then rename, so a crash never leaves a half-written cache
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, b).is_ok() {
             let _ = std::fs::rename(tmp, p);
         }
+        *last = seq;
+    };
+    if wait {
+        write();
+    } else {
+        std::thread::spawn(write);
     }
 }
 

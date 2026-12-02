@@ -1,4 +1,4 @@
-use crate::app::{App, Pane, PopKind};
+use crate::app::{App, Pane, PopKind, ViewPrompt};
 use crate::filter::{Group, MY_WORK};
 use crate::github::{Checks, Pr, Review, age};
 use crate::jira::{Cat, Detail};
@@ -17,7 +17,6 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const ACCENT: Color = Color::Cyan;
 const MARK: Color = Color::Magenta;
-const CHANGED: Color = Color::Yellow;
 /// background of the PR that belongs to the selected issue
 const LINKED: Color = Color::Rgb(30, 45, 60);
 /// Surfaces, a step darker / lighter than a dark terminal's background: the sidebar and
@@ -27,6 +26,7 @@ const RAISED: Color = Color::Rgb(49, 50, 68);
 /// narrowest useful issue list / detail pane
 const LIST_MIN: u16 = 76;
 const DETAIL_MIN: u16 = 46;
+const PRS_MIN: u16 = 46;
 const LABEL_W: usize = 18;
 
 // ---------- styles ----------
@@ -268,6 +268,24 @@ fn empty_note(f: &mut Frame, area: Rect, msg: &str) {
 
 /// A main pane has no box around it: a title bar, a blank row, then the content, whose
 /// area is returned. Its last column is kept for the scroll thumb.
+/// Shown at the right of a title bar while the pane loads; turns while the loop wakes every 80 ms.
+fn spinner() -> Span<'static> {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    Span::styled(FRAMES[(ms / 80 % 10) as usize], Style::new().fg(Color::Yellow))
+}
+
+/// `pos` with a spinner in front while loading.
+fn busy_right(loading: bool, mut pos: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    if loading {
+        if !pos.is_empty() {
+            pos.insert(0, Span::raw(" "));
+        }
+        pos.insert(0, spinner());
+    }
+    pos
+}
+
 fn frame(f: &mut Frame, area: Rect, focused: bool, left: Vec<Span<'static>>, right: Vec<Span<'static>>) -> Rect {
     if area.height == 0 {
         return area;
@@ -335,13 +353,18 @@ fn plan(app: &App, main: Rect) -> Plan {
     };
     let (issues, prs) = if !app.show_prs() {
         (Some(lists), None)
+    } else if lists.width >= LIST_MIN + PRS_MIN {
+        // wide: the cards sit beside the issues
+        let pw = (lists.width * 2 / 5).clamp(PRS_MIN, 60);
+        let [a, b] = Layout::horizontal([Constraint::Min(0), Constraint::Length(pw)]).spacing(1).areas(lists);
+        (Some(a), Some(b))
     } else if lists.height < 14 {
         // no room for two lists: keep the one being used
         if app.focus == Pane::Prs { (None, Some(lists)) } else { (Some(lists), None) }
     } else {
-        // the PR list takes the rows it needs (plus its title), up to 2/5
-        let want = app.visible_prs().len().max(1) as u16 + 2;
-        let h = want.min(lists.height * 2 / 5).max(4);
+        // under the issues: two rows a card (plus the title), up to half
+        let want = app.visible_prs().len().max(1) as u16 * 2 + 2;
+        let h = want.min(lists.height / 2).max(4);
         let [a, b] = Layout::vertical([Constraint::Min(0), Constraint::Length(h)]).spacing(1).areas(lists);
         (Some(a), Some(b))
     };
@@ -350,7 +373,9 @@ fn plan(app: &App, main: Rect) -> Plan {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let gap = if f.area().height >= 12 { 1 } else { 0 };
-    let [main, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).spacing(gap).areas(f.area());
+    let [top, main, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).spacing(gap).areas(f.area());
+    draw_views(f, app, top);
     let p = plan(app, main);
     if let Some(r) = p.side {
         draw_projects(f, app, r, p.compact);
@@ -359,7 +384,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_issues(f, app, r, p.compact);
     }
     if let Some(r) = p.prs {
-        draw_prs(f, app, r);
+        draw_prs(f, app, r)
     }
     if let Some(r) = p.detail {
         if app.focus == Pane::Prs { draw_pr_detail(f, app, r, p.beside) } else { draw_detail(f, app, r, p.beside) }
@@ -374,9 +399,65 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.order_edit.is_some() {
         draw_order_edit(f, app);
     }
+    if app.view_prompt.is_some() {
+        draw_view_prompt(f, app);
+    }
     if app.show_help {
         draw_help(f);
     }
+}
+
+// ---------- views ----------
+/// The saved views as tabs: the open one lit, the others quiet.
+fn draw_views(f: &mut Frame, app: &App, area: Rect) {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, t) in app.tabs.views.iter().enumerate() {
+        let n = if i < 9 { format!("{} ", i + 1) } else { String::new() };
+        if i == app.tabs.active {
+            let on = Style::new().bg(RAISED);
+            spans.extend([
+                Span::styled(format!(" {n}"), on.fg(Color::Gray)),
+                Span::styled(format!("{} ", t.name), on.fg(ACCENT).bold()),
+            ]);
+        } else {
+            spans.extend([Span::styled(format!(" {n}"), dim()), Span::styled(format!("{} ", t.name), Style::new().fg(Color::Gray))]);
+        }
+        spans.push(Span::raw(" "));
+    }
+    let right = Line::from(vec![Span::styled("n", Style::new().fg(ACCENT).bold()), Span::styled(" new view ", dim())]);
+    let rw = right.width() as u16;
+    let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(rw)]).areas(area);
+    f.render_widget(Paragraph::new(Line::from(spans)), l);
+    f.render_widget(Paragraph::new(right), r);
+}
+
+/// Naming a view, or confirming that one goes.
+fn draw_view_prompt(f: &mut Frame, app: &App) {
+    let Some(p) = &app.view_prompt else { return };
+    let current = &app.tabs.views[app.tabs.active].name;
+    let (title, body) = match p {
+        ViewPrompt::New(s) => (" New view ".to_string(), vec![search_line(s, true), Line::from(" starts as a copy of the open view".dark_gray())]),
+        ViewPrompt::Rename(s) => (format!(" Rename “{current}” "), vec![search_line(s, true)]),
+        ViewPrompt::Delete => (
+            " Delete view ".to_string(),
+            vec![
+                Line::from(vec![Span::raw("Delete “"), Span::styled(current.clone(), Style::new().bold()), Span::raw("” and its filters?")]),
+                Line::raw(""),
+                Line::from(vec![
+                    Span::styled("y", Style::new().fg(Color::Red).bold()),
+                    Span::styled(" delete · ", dim()),
+                    Span::styled("any other key", Style::new().bold()),
+                    Span::styled(" keeps it", dim()),
+                ]),
+            ],
+        ),
+    };
+    let w = (body.iter().map(|l| l.width()).max().unwrap_or(0).max(title.width()) as u16 + 6).clamp(40, 70);
+    let r = centered(f, w, body.len() as u16 + 2);
+    let b = overlay(title).padding(Padding::horizontal(1));
+    let inner = b.inner(r);
+    f.render_widget(b, r);
+    f.render_widget(Paragraph::new(body), inner);
 }
 
 // ---------- projects ----------
@@ -392,16 +473,16 @@ impl SideWidths {
         let key = real().map(|p| p.key.width()).max().unwrap_or(0).max(2);
         let name = real().map(|p| p.name.width()).max().unwrap_or(0);
         let count = app.projects.iter().map(|p| app.issues.get(&p.key).map_or(1, |v| v.len().to_string().len())).max().unwrap_or(1);
-        let changed = if app.projects.iter().any(|p| app.changed_count(&p.key) > 0) { 4 } else { 0 };
         // selection bar (1) + pin (2) + scroll thumb (1) + margin (1)
-        let full = 5 + key + 1 + name + 1 + changed + count;
+        let full = 5 + key + 1 + name + 1 + count;
         let compact = 5 + key.max("My work".len()) + 1 + count;
         Self { full: full.clamp(24, 32) as u16, compact: compact as u16, key }
     }
 }
 
 fn draw_projects(f: &mut Frame, app: &mut App, area: Rect, compact: bool) {
-    let focused = app.focus == Pane::Projects;
+    // the sidebar never takes the keyboard (Alt+↑/↓, Alt+1…9 pick a project): it only shows
+    // which project is open
     let width = area.width.saturating_sub(3) as usize;
     let keyw = SideWidths::of(app).key;
     let current = app.proj_state.selected();
@@ -410,15 +491,13 @@ fn draw_projects(f: &mut Frame, app: &mut App, area: Rect, compact: bool) {
         .iter()
         .enumerate()
         .map(|(idx, p)| {
-            // while the keyboard is elsewhere, only the open project stands out
-            let quiet = !focused && current != Some(idx);
+            // only the open project stands out
+            let quiet = current != Some(idx);
             let count = match app.issues.get(&p.key) {
                 Some(v) => v.len().to_string(),
                 None if app.loading.contains_key(&p.key) => "…".into(),
                 None => String::new(),
             };
-            let n_changed = app.changed_count(&p.key);
-            let changed = if n_changed > 0 && !compact { format!("+{n_changed} ") } else { String::new() };
             let my_work = p.key == MY_WORK;
             let pin = match app.pinned.iter().position(|k| *k == p.key) {
                 _ if my_work => "◎ ".into(),
@@ -427,7 +506,7 @@ fn draw_projects(f: &mut Frame, app: &mut App, area: Rect, compact: bool) {
                 None => "  ".to_string(),
             };
             // cells for key + name; the counts sit right-aligned after a gap
-            let room = width.saturating_sub(2 + 1 + changed.width() + count.width());
+            let room = width.saturating_sub(2 + 1 + count.width());
             let (key, name) = if my_work {
                 (String::new(), fit("My work", room))
             } else if compact {
@@ -438,9 +517,8 @@ fn draw_projects(f: &mut Frame, app: &mut App, area: Rect, compact: bool) {
                 (k, n)
             };
             let pad = room.saturating_sub(key.width() + name.width()) + 1;
-            let count_style = if compact && n_changed > 0 { Style::new().fg(CHANGED).bold() } else { faint() };
             ListItem::new(Line::from(vec![
-                Span::styled(pin, if quiet { faint() } else { Style::new().fg(if my_work { ACCENT } else { Color::Yellow }) }),
+                Span::styled(pin, if quiet { Style::new().fg(Color::Yellow).add_modifier(Modifier::DIM) } else { Style::new().fg(if my_work { ACCENT } else { Color::Yellow }) }),
                 Span::styled(key, if quiet { faint() } else { Style::new().bold() }),
                 Span::styled(
                     name,
@@ -451,27 +529,24 @@ fn draw_projects(f: &mut Frame, app: &mut App, area: Rect, compact: bool) {
                     },
                 ),
                 Span::raw(" ".repeat(pad)),
-                Span::styled(changed, Style::new().fg(CHANGED).bold()),
-                Span::styled(count, count_style),
+                Span::styled(count, faint()),
             ]))
         })
         .collect();
     let n = app.projects.len();
-    let mut t = vec![head("Projects", focused)];
-    if app.loading_projects {
-        t.push(Span::styled(" loading…", Style::new().fg(Color::Yellow)));
-    } else if !compact {
+    let mut t = vec![head("Projects", false)];
+    if !compact {
         t.push(Span::styled(format!(" {n}"), dim()));
     }
     // the sidebar sits on its own darker surface
     f.render_widget(Block::new().style(Style::new().bg(SUNK)), area);
-    let content = frame(f, area, focused, t, vec![]);
+    let content = frame(f, area, false, t, busy_right(app.loading_projects, vec![]));
     let list = List::new(items)
-        .highlight_style(sel(focused))
-        .highlight_symbol(Span::styled("▌", if focused { Style::new().fg(ACCENT) } else { dim() }))
+        .highlight_style(Style::new().bg(RAISED).bold())
+        .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
         .highlight_spacing(HighlightSpacing::Always);
     f.render_stateful_widget(list, rows_of(content), &mut app.proj_state);
-    scrollbar(f, content, n, content.height as usize, app.proj_state.offset(), focused);
+    scrollbar(f, content, n, content.height as usize, app.proj_state.offset(), false);
 }
 
 // ---------- issues ----------
@@ -521,7 +596,6 @@ fn label_cell(labels: &[&String], width: usize) -> Cell<'static> {
 
 fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
     let focused = app.focus == Pane::Issues;
-    let baselined = app.current_project().is_some_and(|p| app.cache.baselined.contains(&p.key));
     let sections = app.sections();
     let grouped = sections.iter().any(|s| !s.name.is_empty());
     // the plain list keeps its column names (the sort shows on one of them)
@@ -555,19 +629,10 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
     let cols = fit_cols(&user_cols, nat, area.width.saturating_sub(1) as usize);
     let issue_row = |i: &crate::jira::Issue| -> Row<'static> {
         let marked = app.marked.contains(&i.key);
-        let changed = baselined && app.is_changed(i);
-        let (sym, sym_color) = if marked {
-            ("●", MARK)
-        } else if changed {
-            ("◆", CHANGED)
-        } else {
-            (" ", MARK)
-        };
-        let mut cells = vec![Cell::from(sym).fg(sym_color)];
+        let mut cells = vec![Cell::from(if marked { "●" } else { " " }).fg(MARK)];
         cells.extend(cols.iter().map(|(c, w)| match c {
             Col::Key => {
-                let k = Cell::from(i.key.clone());
-                if changed { k.fg(CHANGED).bold() } else { k.style(faint()) }
+                Cell::from(i.key.clone()).style(faint())
             }
             Col::Pr => match pr_text(&i.key) {
                 Some((p, num, more)) => {
@@ -670,9 +735,7 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
     if !app.marked.is_empty() {
         t.extend([sep(), Span::styled(format!("● {} marked", app.marked.len()), Style::new().fg(MARK).bold())]);
     }
-    if loading {
-        t.extend([sep(), Span::styled("loading…", Style::new().fg(Color::Yellow))]);
-    } else if !app.fresh.contains(&pkey)
+    if !loading && !app.fresh.contains(&pkey)
         && let Some(at) = app.fetched_at.get(&pkey)
     {
         t.extend([sep(), Span::styled(format!("cached {}", crate::cache::ago(*at)), dim())]);
@@ -683,7 +746,7 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
     {
         pos.push(Span::styled(format!("{}/{n}", i + 1), dim()));
     }
-    let content = frame(f, area, focused, t, pos);
+    let content = frame(f, area, focused, t, busy_right(loading || app.busy, pos));
 
     let widths: Vec<Constraint> = std::iter::once(Constraint::Length(1))
         .chain(cols.iter().map(|(c, w)| {
@@ -752,12 +815,13 @@ fn person_cell(name: &str, width: usize) -> Cell<'static> {
 
 // ---------- detail ----------
 /// A pane of pre-wrapped lines, scrolled by `scroll` (clamped so the end stays on screen).
-fn draw_scrolled(f: &mut Frame, area: Rect, t: Vec<Span<'static>>, lines: Vec<Line<'static>>, scroll: &mut u16, focused: bool, beside: bool) {
+/// `title`: left and right parts of the title bar.
+fn draw_scrolled(f: &mut Frame, area: Rect, title: (Vec<Span<'static>>, Vec<Span<'static>>), lines: Vec<Line<'static>>, scroll: &mut u16, focused: bool, beside: bool) {
     // beside the lists it sits on the sidebar's darker surface
     if beside {
         f.render_widget(Block::new().style(Style::new().bg(SUNK)), area);
     }
-    let content = frame(f, area, focused, t, vec![]);
+    let content = frame(f, area, focused, title.0, title.1);
     let view = content.height as usize;
     let total = lines.len();
     let max = total.saturating_sub(view);
@@ -819,6 +883,7 @@ fn detail_lines(d: &Detail, cat: Option<&Cat>, width: usize) -> Vec<Line<'static
 
 fn draw_detail(f: &mut Frame, app: &mut App, area: Rect, beside: bool) {
     let key = app.current_issue_key();
+    let loading = key.as_ref().is_some_and(|k| app.detail_loading.contains(k));
     let focused = app.focus == Pane::Detail;
     let width = area.width.saturating_sub(4) as usize;
     let (t, lines) = match key.as_ref().and_then(|k| app.details.get(k)) {
@@ -831,7 +896,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect, beside: bool) {
             (vec![head(key.unwrap_or_else(|| "Detail".into()), focused)], vec![Line::from(msg.dark_gray())])
         }
     };
-    draw_scrolled(f, area, t, lines, &mut app.detail_scroll, focused, beside);
+    draw_scrolled(f, area, (t, busy_right(loading, vec![])), lines, &mut app.detail_scroll, focused, beside);
 }
 
 // ---------- footer ----------
@@ -863,9 +928,13 @@ fn hints(app: &App) -> Vec<Hint> {
     if app.filtering {
         return vec![("type", "to search"), ("Esc", "clear"), ("Enter", "keep")];
     }
+    match app.view_prompt {
+        Some(ViewPrompt::Delete) => return vec![("y", "delete"), ("any other key", "keep")],
+        Some(_) => return vec![("type", "a name"), ("Esc", "cancel"), ("Enter", "save")],
+        None => {}
+    }
     let mut h: Vec<Hint> = vec![];
     match app.focus {
-        Pane::Projects => h.extend([("Enter", "issues"), ("*", "pin"), ("z", "hide")]),
         Pane::Issues if app.on_fold() => h.extend([("Enter", "unfold"), ("X", "unfold all")]),
         Pane::Issues => {
             // the few keys used all day; the rest is one `?` away
@@ -878,13 +947,13 @@ fn hints(app: &App) -> Vec<Hint> {
             }
             h.extend([("Enter", "detail"), ("/", "search"), ("s", "status")]);
             if app.view.group_by() == crate::view::GroupBy::None {
-                h.extend([("t", "sort"), ("v", "groups")]);
+                h.push(("t", "sort"));
             } else {
-                h.extend([("x", "fold group"), ("v", "list")]);
+                h.push(("x", "fold group"));
             }
         }
         Pane::Prs => h.extend([("Enter", "detail"), ("o", "open"), ("Tab", "issues")]),
-        Pane::Detail => h.extend([("j/k", "scroll"), ("o", "open"), ("h", "back")]),
+        Pane::Detail => h.extend([("j/k", "scroll"), ("o", "open"), ("Esc", "back")]),
     }
     h.push(("?", "all keys"));
     h
@@ -894,7 +963,9 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // with the PR pane closed, only a review waiting for you is worth a mention
     let waiting = if app.show_prs() { 0 } else { app.visible_prs().iter().filter(|p| p.wants_me).count() };
     let note = if waiting > 0 { format!("● {waiting} PR waiting for you · g ") } else { String::new() };
-    let [left, right] = Layout::horizontal([Constraint::Min(1), Constraint::Length(note.width() as u16)]).areas(area);
+    let ver = concat!("v", env!("CARGO_PKG_VERSION"), " ");
+    let right_w = (note.width() + ver.len()) as u16;
+    let [left, right] = Layout::horizontal([Constraint::Min(1), Constraint::Length(right_w)]).areas(area);
     let room = left.width.saturating_sub(1) as usize;
     let mut spans = vec![Span::raw(" ")];
     let mut used = 0;
@@ -931,7 +1002,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     f.render_widget(Paragraph::new(Line::from(spans)), left);
-    f.render_widget(Paragraph::new(Line::from(Span::styled(note, Style::new().fg(MARK))).right_aligned()), right);
+    let tail = Line::from(vec![Span::styled(note, Style::new().fg(MARK)), Span::styled(ver, faint())]);
+    f.render_widget(Paragraph::new(tail.right_aligned()), right);
 }
 
 // ---------- popups ----------
@@ -1033,8 +1105,15 @@ const HELP_LEFT: &[HelpGroup] = &[
         ("j k  ↑ ↓", "up / down"),
         ("Home End", "top / bottom"),
         ("PgUp PgDn", "page"),
-        ("Tab  h l", "switch pane"),
-        ("1-9", "jump to pinned project"),
+        ("Tab  ← →", "switch pane"),
+        ("Alt+↑ ↓", "previous / next project"),
+        ("Alt+1-9", "pinned project"),
+    ]),
+    ("Views", &[
+        ("1-9", "open view"),
+        ("Alt+[ ]", "previous / next view"),
+        ("n  N", "new view (copy) / rename"),
+        ("D", "delete view"),
     ]),
     ("Panels", &[
         ("Enter", "issue detail"),
@@ -1047,10 +1126,9 @@ const HELP_LEFT: &[HelpGroup] = &[
         ("/", "search text"),
         ("f", "filters (status, type, JQL…)"),
         ("t", "sort by column (again flips)"),
-        ("V", "list, or group by status, project…"),
+        ("v", "list, or group by status, project…"),
         ("x  X", "fold group / unfold all"),
-        ("←  →", "previous / next group"),
-        ("v", "plain list ↔ groups"),
+        ("←  →", "previous / next group (list)"),
         ("Esc", "clear search, then marks"),
     ]),
 ];
@@ -1072,7 +1150,6 @@ const HELP_RIGHT: &[HelpGroup] = &[
         ("*", "pin / unpin"),
         ("r", "refresh project + PRs"),
         ("R", "reload everything"),
-        ("c", "mark listed issues as seen"),
         ("Ctrl+c", "quit"),
     ]),
 ];
@@ -1105,7 +1182,6 @@ fn legend_lines() -> Vec<Line<'static>> {
         Line::raw(""),
         section("Legend"),
         sym("●", MARK, "marked"),
-        sym("◆", CHANGED, "new / changed since last look"),
         sym("◎ My work", ACCENT, "assigned to you, all projects"),
         Line::from(vec![
             Span::styled(" #123       ", Style::new().fg(Color::Yellow)),
@@ -1275,6 +1351,27 @@ fn checks_span(c: Checks) -> Span<'static> {
     }
 }
 
+/// Second card background, so cards can touch without a gap between them.
+const ZEBRA: Color = Color::Rgb(36, 37, 53);
+
+/// What a PR is waiting on, in a word, and its color.
+fn pr_state(p: &Pr) -> (&'static str, Color) {
+    if p.draft {
+        ("draft", Color::DarkGray)
+    } else if p.wants_me {
+        ("for you", MARK)
+    } else {
+        match p.review {
+            Review::Changes => ("changes", Color::Red),
+            Review::Approved => ("approved", Color::Green),
+            _ => ("in review", Color::Yellow),
+        }
+    }
+}
+
+/// A two-line card per PR:
+///   ▎ #436      feat(production): reserve purchases…   5d
+///   ▎ TSM-251   in review  ·  ◌ 5/6             LorenzoM3
 fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     let key = app.current_project().map(|p| p.key.clone()).unwrap_or_default();
     let focused = app.focus == Pane::Prs;
@@ -1284,77 +1381,94 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     let n = prs.len();
     let waiting = prs.iter().filter(|p| p.wants_me).count();
     let loading = app.prs_loading.contains(&key);
+    let selected = app.pr_state.selected().filter(|i| *i < n);
 
     let mut t = vec![head("Pull requests", focused), Span::styled(format!("  {n}"), dim())];
     if waiting > 0 {
         t.extend([sep(), Span::styled(format!("● {waiting} waiting for you"), Style::new().fg(MARK).bold())]);
     }
-    if loading {
-        t.extend([sep(), Span::styled("loading…", Style::new().fg(Color::Yellow))]);
-    }
     let mut pos = vec![];
-    if let Some(i) = app.pr_state.selected().filter(|i| focused && *i < n) {
+    if let Some(i) = selected.filter(|_| focused) {
         pos.push(Span::styled(format!("{}/{n}", i + 1), dim()));
     }
-    let content = frame(f, area, focused, t, pos);
+    let content = frame(f, area, focused, t, busy_right(loading, pos));
     if let Some(e) = app.pr_errors.get(&key).filter(|_| n == 0) {
         let r = Rect { x: content.x + 2, width: content.width.saturating_sub(4), ..content };
         f.render_widget(Paragraph::new(Line::from(format!("GitHub: {e}").red())).wrap(Wrap { trim: true }), r);
         return;
+    }
+    if n == 0 {
+        return empty_note(f, content, if loading { "Loading…" } else { "No open pull requests" });
     }
 
     // "M3System-TSM#492" → "TSM#492" when every repo starts the same way
     let short = |p: &Pr| p.repo.rsplit('/').next().unwrap_or("").to_string();
     let prefix = common_prefix(&app.prs.values().flatten().map(short).collect::<Vec<_>>());
     let num = |p: &Pr| if with_repo { format!("{}#{}", &short(p)[prefix..], p.number) } else { format!("#{}", p.number) };
-    let ci = |p: &Pr| format!("{}/{}", p.checks_ok, p.checks_total).len();
-    let num_w = prs.iter().map(|p| num(p).width()).max().unwrap_or(0).clamp(4, 26);
-    let issue_w = prs.iter().filter_map(|p| p.issue.as_ref()).map(|k| k.width()).max().unwrap_or(0).clamp(5, 12);
-    let ci_w = prs.iter().map(ci).max().unwrap_or(0).max(2);
-    // the author gives way to the title in a narrow pane
-    let inner = area.width.saturating_sub(1) as usize;
-    let author_w = if inner < 72 { 0 } else { prs.iter().map(|p| p.author.width()).max().unwrap_or(0).clamp(6, 14) };
-    let author = author_w > 0;
-    // selection bar + the fixed columns, each with the space before it
-    let fixed = 1 + 1 + [num_w, issue_w, 8, ci_w, 4].iter().map(|w| w + 1).sum::<usize>() + if author { author_w + 1 } else { 0 };
-    let title_w = inner.saturating_sub(fixed + 1);
-    let rows: Vec<Row> = prs
-        .iter()
-        .map(|p| {
-            let linked = p.issue.is_some() && p.issue == cur_issue;
-            let mut cells = vec![
-                Cell::from(if p.wants_me { Span::styled("●", Style::new().fg(MARK).bold()) } else { Span::raw("") }),
-                Cell::from(fit(&num(p), num_w)).style(faint()),
-                match &p.issue {
-                    Some(k) => Cell::from(fit(k, issue_w)).style(faint()),
-                    None => Cell::from(""),
-                },
-                Cell::from(fit(&p.title, title_w)),
-            ];
-            if author {
-                cells.push(Cell::from(fit(&p.author, author_w)).style(faint()));
+    let pad = |s: &str, w: usize| {
+        let s = fit(s, w);
+        let gap = w.saturating_sub(s.width());
+        s + &" ".repeat(gap)
+    };
+    let width = |v: &[Span]| v.iter().map(|s| s.content.width()).sum::<usize>();
+
+    let w = content.width.saturating_sub(2) as usize;
+    // PR number over its issue key, in a column of their own so every title starts at the same place
+    let num_w = prs.iter().map(|p| num(p).width().max(p.issue.as_ref().map_or(0, |k| k.width()))).max().unwrap_or(3).clamp(3, 16);
+    let gutter = 2 + num_w + 2;
+    let mut lines: Vec<Line<'static>> = vec![];
+    for (i, p) in prs.iter().enumerate() {
+        let (state, color) = pr_state(p);
+        let on = focused && selected == Some(i);
+        let stripe = Span::styled(if on { "▌ " } else { "▎ " }, Style::new().fg(if on { ACCENT } else { color }));
+        // 1: number │ title … age
+        let right = age(&p.created_at);
+        let title = fit(&p.title, w.saturating_sub(gutter + right.width() + 2));
+        let gap = w.saturating_sub(gutter + title.width() + right.width());
+        let l1 = vec![
+            stripe.clone(),
+            Span::styled(pad(&num(p), num_w + 2), Style::new().fg(ACCENT).bold()),
+            Span::styled(title, if on { Style::new().bold() } else { Style::new() }),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(right, faint()),
+        ];
+        // 2: issue │ state · checks … author
+        let dot = || Span::styled("  ·  ", faint());
+        let mut l2 = vec![
+            stripe,
+            Span::styled(pad(p.issue.as_deref().unwrap_or(""), num_w + 2), Style::new().fg(ACCENT).add_modifier(Modifier::DIM)),
+            Span::styled(state, Style::new().fg(color)),
+        ];
+        if p.checks_total > 0 || p.checks != Checks::None {
+            l2.extend([dot(), checks_span(p.checks)]);
+            if p.checks_total > 0 {
+                l2.push(Span::styled(format!(" {}/{}", p.checks_ok, p.checks_total), faint()));
             }
-            cells.extend([Cell::from(review_span(p)), Cell::from(checks_count(p)), Cell::from(age(&p.created_at)).style(faint())]);
-            let row = Row::new(cells);
-            if linked { row.bold().bg(LINKED) } else { row }
-        })
-        .collect();
-    let len = |w: usize| Constraint::Length(w as u16);
-    let mut widths = vec![len(1), len(num_w), len(issue_w), Constraint::Fill(1)];
-    if author {
-        widths.push(len(author_w));
+        }
+        let used = width(&l2);
+        let who = fit(&p.author, w.saturating_sub(used + 2));
+        l2.push(Span::raw(" ".repeat(w.saturating_sub(used + who.width()))));
+        l2.push(Span::styled(who, faint()));
+        let bg = if on {
+            RAISED
+        } else if p.issue.is_some() && p.issue == cur_issue {
+            LINKED
+        } else if i % 2 == 0 {
+            SUNK
+        } else {
+            ZEBRA
+        };
+        lines.push(Line::from(l1).bg(bg));
+        lines.push(Line::from(l2).bg(bg));
     }
-    widths.extend([len(8), len(ci_w), len(4)]);
-    let table = Table::new(rows, widths)
-        .row_highlight_style(if focused { sel(true) } else { Style::new() })
-        .highlight_symbol(if focused { bar(true) } else { Span::raw(" ") })
-        .highlight_spacing(HighlightSpacing::Always)
-        .column_spacing(1);
-    f.render_stateful_widget(table, rows_of(content), &mut app.pr_state);
-    scrollbar(f, content, n, content.height as usize, app.pr_state.offset(), focused);
-    if n == 0 {
-        empty_note(f, content, if loading { "Loading…" } else { "No open pull requests" });
-    }
+    // keep the selected card in view
+    let view = content.height as usize;
+    let sel_end = selected.map_or(0, |i| i * 2 + 2);
+    let off = sel_end.saturating_sub(view).min(lines.len().saturating_sub(view));
+    let area = Rect { x: content.x + 1, width: content.width.saturating_sub(1), ..content };
+    let total = lines.len();
+    f.render_widget(Paragraph::new(lines.into_iter().skip(off).take(view).collect::<Vec<_>>()), rows_of(area));
+    scrollbar(f, area, total, view, off, focused);
 }
 
 /// Bytes shared by the start of every name, cut back to the last separator ("M3System-").
@@ -1380,7 +1494,7 @@ fn draw_pr_detail(f: &mut Frame, app: &mut App, area: Rect, beside: bool) {
     let width = area.width.saturating_sub(4) as usize;
     let Some(p) = app.pr_state.selected().and_then(|i| app.visible_prs().get(i)).cloned() else {
         let l = vec![Line::from("No pull request selected".dark_gray())];
-        draw_scrolled(f, area, vec![head("Pull request", true)], l, &mut app.detail_scroll, true, beside);
+        draw_scrolled(f, area, (vec![head("Pull request", true)], vec![]), l, &mut app.detail_scroll, true, beside);
         return;
     };
     let bold = Style::new().bold();
@@ -1421,7 +1535,7 @@ fn draw_pr_detail(f: &mut Frame, app: &mut App, area: Rect, beside: bool) {
         l.extend(prose(&p.body, width));
     }
     let t = vec![head(format!("{}#{}", p.repo.rsplit('/').next().unwrap_or(""), p.number), true), sep(), plain("pull request")];
-    draw_scrolled(f, area, t, l, &mut app.detail_scroll, true, beside);
+    draw_scrolled(f, area, (t, vec![]), l, &mut app.detail_scroll, true, beside);
 }
 
 #[cfg(test)]

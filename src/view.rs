@@ -2,6 +2,7 @@
 //! Stored next to the config in `view.toml` (hand-editable).
 use ratatui::widgets::ListState;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -105,8 +106,6 @@ impl GroupBy {
 pub struct View {
     /// what the list is grouped by: Status, Project, Priority, Assignee, Label, Type, or List (no groups)
     pub group: String,
-    /// the grouping `V` returns to from the plain list
-    pub last_group: String,
     /// folded groups (lowercase names)
     pub folded: Vec<String>,
     /// visible columns, in order (columns not listed are hidden)
@@ -122,7 +121,6 @@ impl Default for View {
         let cols = [Col::Key, Col::Pr, Col::Status, Col::Priority, Col::Assignee, Col::Labels, Col::Summary];
         Self {
             group: GroupBy::Status.name().to_string(),
-            last_group: GroupBy::Status.name().to_string(),
             folded: vec![],
             columns: cols.iter().map(|c| c.name().to_string()).collect(),
             labels: vec![],
@@ -193,6 +191,79 @@ pub fn save(v: &View) -> anyhow::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     std::fs::write(&p, toml::to_string(v)?)?;
+    Ok(())
+}
+
+// ---------- saved views (tabs) ----------
+/// One saved view: how the issue list is grouped, sorted, filtered and which columns it shows.
+/// Label priority stays shared by every view (in `view.toml`).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Tab {
+    pub name: String,
+    pub group: String,
+    pub folded: Vec<String>,
+    pub columns: Vec<String>,
+    /// sort column and direction
+    pub sort: String,
+    pub desc: bool,
+    /// filter per project (projects not listed use the default: not done)
+    pub filters: BTreeMap<String, crate::filter::Filter>,
+}
+
+impl Default for Tab {
+    fn default() -> Self {
+        let v = View::default();
+        Self {
+            name: "Issues".into(),
+            group: v.group,
+            folded: vec![],
+            columns: v.columns,
+            sort: Col::Key.name().into(),
+            desc: true,
+            filters: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Tabs {
+    /// index of the open view
+    pub active: usize,
+    pub views: Vec<Tab>,
+}
+
+fn tabs_path() -> PathBuf {
+    crate::config::path().with_file_name("views.toml")
+}
+
+/// The saved views. The first run builds one from the older `view.toml` and `filters.toml`.
+pub fn load_tabs(v: &View) -> Tabs {
+    let mut t: Tabs = std::fs::read_to_string(tabs_path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
+    if t.views.is_empty() {
+        t.views.push(Tab {
+            group: v.group.clone(),
+            folded: v.folded.clone(),
+            columns: v.columns.clone(),
+            filters: crate::filter::load(),
+            ..Tab::default()
+        });
+    }
+    t.active = t.active.min(t.views.len() - 1);
+    t
+}
+
+pub fn save_tabs(t: &Tabs) -> anyhow::Result<()> {
+    let p = tabs_path();
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut t = Tabs { active: t.active, views: t.views.clone() };
+    for v in &mut t.views {
+        v.filters.retain(|_, f| !f.is_default());
+    }
+    std::fs::write(&p, toml::to_string(&t)?)?;
     Ok(())
 }
 
@@ -307,6 +378,22 @@ mod tests {
         // an old view.toml has no `group`: it gets the default
         let old: View = toml::from_str("columns = [\"Key\"]").unwrap();
         assert_eq!(old.group_by(), GroupBy::Status);
+    }
+
+    #[test]
+    fn views_round_trip_through_toml() {
+        let mut f = crate::filter::Filter::default();
+        f.jql = "labels = bug".into();
+        let t = Tabs {
+            active: 1,
+            views: vec![
+                Tab::default(),
+                Tab { name: "Bugs".into(), group: "List".into(), filters: [("TX".to_string(), f)].into(), ..Tab::default() },
+            ],
+        };
+        let back: Tabs = toml::from_str(&toml::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back.active, 1);
+        assert_eq!(back.views, t.views);
     }
 
     #[test]

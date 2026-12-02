@@ -1,5 +1,4 @@
-//! Per-project issue filters: model, JQL builder, persistence and panel state.
-use anyhow::Result;
+//! Per-project issue filters: model, JQL builder, loading of the older filters.toml and panel state.
 use ratatui::widgets::ListState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -309,16 +308,6 @@ fn path() -> PathBuf {
 
 pub fn load() -> BTreeMap<String, Filter> {
     std::fs::read_to_string(path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
-}
-
-pub fn save(all: &BTreeMap<String, Filter>) -> Result<()> {
-    let p = path();
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let keep: BTreeMap<_, _> = all.iter().filter(|(_, f)| !f.is_default()).collect();
-    std::fs::write(p, toml::to_string(&keep)?)?;
-    Ok(())
 }
 
 // ---------- panel state ----------

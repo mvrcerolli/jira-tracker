@@ -29,6 +29,8 @@ pub enum Msg {
     Me(Res<(String, String)>),
     /// how: path taken and time spent, shown in the status line
     Applied { keys: Vec<String>, ok_keys: Vec<String>, edit: Edit, errs: Vec<String>, how: String },
+    /// a terminal event, from the input thread (handled by the main loop)
+    Term(crossterm::event::Event),
 }
 
 /// Reference data shared by the filter panel and the edit popups.
@@ -56,7 +58,6 @@ impl RefNeeds {
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum Pane {
-    Projects,
     Issues,
     Prs,
     Detail,
@@ -69,6 +70,13 @@ pub enum PopKind {
     Priority,
     Sort,
     Group,
+}
+
+/// Naming a new view, renaming the open one, or confirming its deletion.
+pub enum ViewPrompt {
+    New(String),
+    Rename(String),
+    Delete,
 }
 
 /// One group of the issue list; `name` is empty when the list isn't grouped.
@@ -217,8 +225,8 @@ pub struct App {
     /// view -> unix time its data was fetched
     pub fetched_at: HashMap<String, u64>,
     last_refresh: Instant,
-    /// issues I just edited: mark as seen once they come back
-    just_edited: HashSet<String>,
+    /// issues as they were before an edit still being sent, to put back if it fails
+    before_edit: HashMap<String, Issue>,
     pub loading_projects: bool,
     pub issue_state: TableState,
     pub marked: HashSet<String>,
@@ -232,6 +240,9 @@ pub struct App {
     pub show_help: bool,
     pub sort_col: Col,
     pub view: View,
+    /// saved views (tabs); the open one is mirrored in `view`, `sort_*` and `filters`
+    pub tabs: view::Tabs,
+    pub view_prompt: Option<ViewPrompt>,
     pub order_edit: Option<OrderEdit>,
     pub sort_desc: bool,
     pub pinned: Vec<String>,
@@ -274,7 +285,7 @@ impl App {
             proj_state: ListState::default(),
             issues: HashMap::new(),
             loading: HashMap::new(),
-            filters: filter::load(),
+            filters: BTreeMap::new(),
             filter_opts: HashMap::new(),
             filter_opts_loading: HashSet::new(),
             fpanel: None,
@@ -293,7 +304,7 @@ impl App {
             fresh: HashSet::new(),
             fetched_at: HashMap::new(),
             last_refresh: Instant::now(),
-            just_edited: HashSet::new(),
+            before_edit: HashMap::new(),
             loading_projects: false,
             issue_state: TableState::default(),
             marked: HashSet::new(),
@@ -307,12 +318,14 @@ impl App {
             show_help: false,
             sort_col: Col::Key,
             view: view::load(),
+            tabs: view::Tabs::default(),
+            view_prompt: None,
             order_edit: None,
             sort_desc: true,
             pinned: crate::config::load_pins(),
             popup: None,
             popup_seq: 0,
-            focus: Pane::Projects,
+            focus: Pane::Issues,
             prev_list: Pane::Issues,
             filter: String::new(),
             filtering: false,
@@ -322,13 +335,16 @@ impl App {
             busy: false,
             quit: false,
         };
+        app.tabs = view::load_tabs(&app.view);
+        let t = app.tabs.views[app.tabs.active].clone();
+        app.apply_tab(&t);
         app.load_cache();
         app.fetch_projects();
         app.ensure_issues();
         app
     }
 
-    // ---------- cache / seen ----------
+    // ---------- cache ----------
     fn load_cache(&mut self) {
         self.cache = cache::load(self.client.base_url());
         self.projects = with_my_work(self.cache.projects.clone());
@@ -348,44 +364,21 @@ impl App {
         self.sync_refs();
         self.details = self.cache.details.clone();
         self.show_projects = !self.cache.hide_projects;
-        self.focus = if self.show_projects { Pane::Projects } else { Pane::Issues };
         if self.cache.me.is_none() {
             self.spawn(|c| Msg::Me(c.myself().map_err(|e| e.to_string())));
         }
         self.clamp_issue();
     }
 
-    pub fn save_cache(&mut self) {
-        // forget "seen" entries for issues no longer in any cached list
+    /// Save the cache in the background; `wait` writes it before returning (on quit).
+    pub fn save_cache(&mut self, wait: bool) {
+        // forget details of issues no longer in any cached list
         let live: HashSet<String> =
             self.cache.lists.values().flat_map(|l| l.issues.iter().map(|i| i.key.clone())).collect();
-        let seen: HashMap<String, String> =
-            self.cache.seen.iter().filter(|(k, _)| live.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
-        self.cache.seen = seen;
         self.cache.details.retain(|k, _| live.contains(k));
-        cache::save(&mut self.cache);
+        cache::save(&mut self.cache, wait);
         self.dirty = false;
         self.last_save = Instant::now();
-    }
-
-    /// New or updated since the user last looked at it.
-    pub fn is_changed(&self, i: &Issue) -> bool {
-        self.cache.seen.get(&i.key) != Some(&i.updated)
-    }
-
-    pub fn changed_count(&self, view: &str) -> usize {
-        if !self.cache.baselined.contains(view) {
-            return 0;
-        }
-        self.issues.get(view).map(|l| l.iter().filter(|i| self.is_changed(i)).count()).unwrap_or(0)
-    }
-
-    fn mark_seen(&mut self, keys: &[String]) {
-        let Some(view) = self.current_project().map(|p| p.key.clone()) else { return };
-        let Some(list) = self.issues.get(&view) else { return };
-        for i in list.iter().filter(|i| keys.contains(&i.key)) {
-            self.cache.seen.insert(i.key.clone(), i.updated.clone());
-        }
     }
 
     fn refresh_all(&mut self) {
@@ -529,12 +522,167 @@ impl App {
         if let Err(e) = view::save(&self.view) {
             self.status = format!("Error saving view: {e}");
         }
+        self.save_views();
+    }
+
+    // ---------- saved views ----------
+    /// The open view as it is now.
+    fn current_tab(&self) -> view::Tab {
+        view::Tab {
+            name: self.tabs.views[self.tabs.active].name.clone(),
+            group: self.view.group.clone(),
+            folded: self.view.folded.clone(),
+            columns: self.view.columns.clone(),
+            sort: self.sort_col.name().into(),
+            desc: self.sort_desc,
+            filters: self.filters.clone(),
+        }
+    }
+
+    fn apply_tab(&mut self, t: &view::Tab) {
+        self.view.group = t.group.clone();
+        self.view.folded = t.folded.clone();
+        self.view.columns = t.columns.clone();
+        self.sort_col = Col::parse(&t.sort).unwrap_or(Col::Key);
+        self.sort_desc = t.desc;
+        self.filters = t.filters.clone();
+    }
+
+    /// Write every view to `views.toml`, the open one as it is now.
+    fn save_views(&mut self) {
+        let a = self.tabs.active;
+        self.tabs.views[a] = self.current_tab();
+        if let Err(e) = view::save_tabs(&self.tabs) {
+            self.status = format!("Error saving views: {e}");
+        }
+    }
+
+    fn switch_view(&mut self, i: usize) {
+        if i >= self.tabs.views.len() || i == self.tabs.active {
+            return;
+        }
+        self.save_views();
+        self.open_tab(i);
+    }
+
+    /// Show view `i`: its settings, and the lists its filters fetch.
+    fn open_tab(&mut self, i: usize) {
+        let keep = self.current_issue_key();
+        let old: HashMap<String, String> = self.issues.keys().map(|k| (k.clone(), self.filter_for(k).to_jql(k))).collect();
+        self.tabs.active = i;
+        let t = self.tabs.views[i].clone();
+        self.apply_tab(&t);
+        for (k, was) in old {
+            let jql = self.filter_for(&k).to_jql(&k);
+            if jql == was {
+                continue;
+            }
+            self.fresh.remove(&k);
+            self.loading.remove(&k);
+            if let Some(l) = self.cache.lists.get(&jql).cloned() {
+                self.fetched_at.insert(k.clone(), l.at);
+                self.issues.insert(k, l.issues);
+            } else {
+                self.fetched_at.remove(&k);
+                match self.local_preview(&k) {
+                    Some(p) => self.issues.insert(k, p),
+                    None => self.issues.remove(&k),
+                };
+            }
+        }
+        // projects not opened yet, cached under this view's filters
+        let more: Vec<cache::CachedList> = self
+            .cache
+            .lists
+            .values()
+            .filter(|l| !self.issues.contains_key(&l.view) && l.jql == self.filter_for(&l.view).to_jql(&l.view))
+            .cloned()
+            .collect();
+        for l in more {
+            self.fetched_at.insert(l.view.clone(), l.at);
+            self.issues.insert(l.view, l.issues);
+        }
+        self.marked.clear();
+        self.issue_state.select(keep.and_then(|k| self.row_of(&k)));
+        self.clamp_issue();
+        self.ensure_issues();
+        if let Err(e) = view::save_tabs(&self.tabs) {
+            self.status = format!("Error saving views: {e}");
+        }
+    }
+
+    fn step_view(&mut self, d: isize) {
+        let n = self.tabs.views.len() as isize;
+        self.switch_view((self.tabs.active as isize + d).rem_euclid(n) as usize);
+    }
+
+    /// A new view, starting as a copy of the open one.
+    fn new_view(&mut self, name: String) {
+        self.save_views();
+        let mut t = self.current_tab();
+        t.name = name;
+        self.tabs.views.push(t);
+        self.open_tab(self.tabs.views.len() - 1);
+    }
+
+    fn delete_view(&mut self) {
+        if self.tabs.views.len() < 2 {
+            return;
+        }
+        let removed = self.tabs.active;
+        let name = self.tabs.views[removed].name.clone();
+        // open a neighbour first: the lists on screen still follow the deleted view's filters
+        let next = if removed > 0 { removed - 1 } else { 1 };
+        self.open_tab(next);
+        self.tabs.views.remove(removed);
+        self.tabs.active = if next > removed { next - 1 } else { next };
+        self.status = match view::save_tabs(&self.tabs) {
+            Ok(()) => format!("Deleted the view “{name}”"),
+            Err(e) => format!("Error saving views: {e}"),
+        };
+    }
+
+    /// Keys while naming a view or confirming a deletion.
+    fn prompt_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(p) = self.view_prompt.take() else { return };
+        let (rename, mut s) = match p {
+            ViewPrompt::Delete => {
+                if matches!(k.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
+                    self.delete_view();
+                } else {
+                    self.status = "The view was kept".into();
+                }
+                return;
+            }
+            ViewPrompt::New(s) => (false, s),
+            ViewPrompt::Rename(s) => (true, s),
+        };
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter if !s.trim().is_empty() => {
+                let name = s.trim().to_string();
+                if rename {
+                    self.tabs.views[self.tabs.active].name = name;
+                    self.save_views();
+                } else {
+                    self.new_view(name);
+                }
+                return;
+            }
+            KeyCode::Backspace => {
+                s.pop();
+            }
+            KeyCode::Char(c) if !ctrl && s.chars().count() < 24 => s.push(c),
+            _ => {}
+        }
+        self.view_prompt = Some(if rename { ViewPrompt::Rename(s) } else { ViewPrompt::New(s) });
     }
 
     /// Fold or unfold the group under the selection.
     fn toggle_fold(&mut self) {
         if self.view.group_by() == GroupBy::None {
-            self.status = "The list isn't grouped — v groups it again, V picks a grouping".into();
+            self.status = "The list isn't grouped — v picks a grouping".into();
             return;
         }
         if !self.filter.is_empty() {
@@ -597,9 +745,6 @@ impl App {
         if by != self.view.group_by() {
             self.view.group = by.name().to_string();
             self.view.folded.clear();
-        }
-        if by != GroupBy::None {
-            self.view.last_group = by.name().to_string();
         }
         self.issue_state.select(keep.and_then(|k| self.row_of(&k)));
         self.clamp_issue();
@@ -911,6 +1056,17 @@ impl App {
     }
 
     /// Called every loop iteration: lazily loads the detail of the selected issue (debounced).
+    /// Something is loading (a spinner turns) or a short timer is about to fire: the main
+    /// loop then wakes often instead of once a second.
+    pub fn animating(&self) -> bool {
+        self.busy
+            || self.loading_projects
+            || !self.loading.is_empty()
+            || !self.prs_loading.is_empty()
+            || !self.detail_loading.is_empty()
+            || self.key_changed_at.elapsed() < Duration::from_millis(300)
+    }
+
     pub fn tick(&mut self) {
         if self.focus == Pane::Prs && !self.show_prs() {
             self.focus = Pane::Issues;
@@ -935,12 +1091,9 @@ impl App {
             self.last_key = key.clone();
             self.key_changed_at = Instant::now();
             self.detail_scroll = 0;
-            if let Some(k) = &key {
-                self.mark_seen(std::slice::from_ref(k));
-            }
         }
         if self.dirty && self.last_save.elapsed() > Duration::from_secs(3) {
-            self.save_cache();
+            self.save_cache(false);
         }
         let mins = self.client.refresh_minutes();
         if mins > 0 && self.last_refresh.elapsed() >= Duration::from_secs(mins * 60) {
@@ -984,13 +1137,6 @@ impl App {
                         let keys: HashSet<_> = list.iter().map(|i| i.key.clone()).collect();
                         if self.current_project().is_some_and(|p| p.key == k) {
                             self.marked.retain(|m| keys.contains(m));
-                        }
-                        // first load of a view: everything counts as seen
-                        let first = self.cache.baselined.insert(k.clone());
-                        for i in &list {
-                            if first || self.just_edited.remove(&i.key) {
-                                self.cache.seen.insert(i.key.clone(), i.updated.clone());
-                            }
                         }
                         // drop cached details of issues that changed on the server
                         if let Some(old) = self.issues.get(&k) {
@@ -1096,7 +1242,7 @@ impl App {
             Msg::Applied { keys, ok_keys, edit, errs, how } => {
                 self.busy = false;
                 let ok = ok_keys.len();
-                self.apply_local(&ok_keys, &edit);
+                self.undo_edit(&keys, &ok_keys, &edit);
                 for k in &keys {
                     self.details.remove(k);
                 }
@@ -1106,14 +1252,30 @@ impl App {
                 } else {
                     format!("Error: {ok} ok, {} failed ({how}) — {}", errs.len(), errs.join(" | "))
                 };
-                self.just_edited.extend(keys);
                 self.refresh_all();
                 self.last_key = None; // force detail reload
+            }
+            Msg::Term(_) => {}
+        }
+    }
+
+    /// Put back the fields of the issues whose edit failed.
+    fn undo_edit(&mut self, keys: &[String], ok_keys: &[String], edit: &Edit) {
+        let before = std::mem::take(&mut self.before_edit);
+        for list in self.issues.values_mut() {
+            for i in list.iter_mut().filter(|i| keys.contains(&i.key) && !ok_keys.contains(&i.key)) {
+                let Some(b) = before.get(&i.key) else { continue };
+                match edit {
+                    Edit::Status(_) => (i.status, i.cat) = (b.status.clone(), b.cat.clone()),
+                    Edit::Assignee { .. } => (i.assignee_id, i.assignee) = (b.assignee_id.clone(), b.assignee.clone()),
+                    Edit::Priority(_) => i.priority = b.priority.clone(),
+                    Edit::None => {}
+                }
             }
         }
     }
 
-    /// Reflect a successful edit in every loaded list immediately.
+    /// Reflect an edit in every loaded list.
     fn apply_local(&mut self, keys: &[String], edit: &Edit) {
         let done: HashSet<String> = self.filter_opts.values().flat_map(|o| o.done.iter().cloned()).collect();
         let known: HashSet<String> = self
@@ -1153,25 +1315,30 @@ impl App {
         self.issue_state.select(sel);
     }
 
+    /// Open the project `delta` places up or down the sidebar (Alt+↑/↓).
+    fn step_project(&mut self, delta: isize) {
+        let n = self.projects.len() as isize;
+        if n > 0 {
+            let i = self.proj_state.selected().unwrap_or(0) as isize;
+            self.open_project((i + delta).clamp(0, n - 1) as usize);
+        }
+    }
+
+    fn open_project(&mut self, i: usize) {
+        if Some(i) == self.proj_state.selected() {
+            return;
+        }
+        self.proj_state.select(Some(i));
+        self.issue_state.select(None);
+        self.pr_state.select(Some(0));
+        self.filter.clear();
+        self.marked.clear();
+        self.ensure_issues();
+        self.clamp_issue();
+    }
+
     fn move_sel(&mut self, delta: isize) {
         match self.focus {
-            Pane::Projects => {
-                let n = self.projects.len();
-                if n == 0 {
-                    return;
-                }
-                let i = self.proj_state.selected().unwrap_or(0) as isize;
-                let new = (i + delta).clamp(0, n as isize - 1) as usize;
-                if Some(new) != self.proj_state.selected() {
-                    self.proj_state.select(Some(new));
-                    self.issue_state.select(None);
-                    self.pr_state.select(Some(0));
-                    self.filter.clear();
-                    self.marked.clear();
-                    self.ensure_issues();
-                    self.clamp_issue();
-                }
-            }
             Pane::Issues => {
                 let n = self.item_count();
                 if n == 0 {
@@ -1267,9 +1434,7 @@ impl App {
         } else {
             self.filters.insert(fp.project.clone(), fp.draft);
         }
-        if let Err(e) = filter::save(&self.filters) {
-            self.status = format!("Error: saving filters: {e}");
-        }
+        self.save_views();
         let view = fp.project;
         let jql = self.filter_for(&view).to_jql(&view);
         if let Some(l) = self.cache.lists.get(&jql).cloned() {
@@ -1351,6 +1516,7 @@ impl App {
             let pos = self.row_of(&k);
             self.issue_state.select(pos);
         }
+        self.save_views();
     }
 
     fn open_popup(&mut self, kind: PopKind) {
@@ -1465,7 +1631,6 @@ impl App {
             return;
         }
         self.busy = true;
-        self.status = format!("Updating {} issue(s)…", p.targets.len());
         let Popup { kind, targets, trans, .. } = p;
         let edit = match kind {
             PopKind::Status => Edit::Status(opt.extra.clone()),
@@ -1482,6 +1647,9 @@ impl App {
             PopKind::Priority => Edit::Priority(opt.label.clone()),
             PopKind::Sort | PopKind::Group => Edit::None,
         };
+        // show the change right away; put the old values back for any issue Jira refuses
+        self.before_edit = self.issues.values().flatten().filter(|i| targets.contains(&i.key)).map(|i| (i.key.clone(), i.clone())).collect();
+        self.apply_local(&targets, &edit);
         self.spawn(move |c| {
             let t0 = Instant::now();
             let results = par_map(&targets, |key| match kind {
@@ -1508,6 +1676,7 @@ impl App {
     // ---------- keys ----------
     pub fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
         if ctrl && k.code == KeyCode::Char('c') {
             self.quit = true;
             return;
@@ -1526,6 +1695,10 @@ impl App {
         }
         if self.fpanel.is_some() {
             self.filter_key(k);
+            return;
+        }
+        if self.view_prompt.is_some() {
+            self.prompt_key(k);
             return;
         }
         if self.filtering {
@@ -1547,7 +1720,9 @@ impl App {
         }
         match k.code {
             KeyCode::Esc => {
-                if !self.filter.is_empty() {
+                if self.focus == Pane::Detail {
+                    self.focus = self.prev_list;
+                } else if !self.filter.is_empty() {
                     self.filter.clear();
                     self.clamp_issue();
                 } else {
@@ -1558,6 +1733,8 @@ impl App {
             KeyCode::Char('u') if ctrl => self.scroll_detail(-10),
             KeyCode::Char('J') => self.scroll_detail(3),
             KeyCode::Char('K') => self.scroll_detail(-3),
+            KeyCode::Down if alt => self.step_project(1),
+            KeyCode::Up if alt => self.step_project(-1),
             KeyCode::Char('j') | KeyCode::Down => self.move_sel(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_sel(-1),
             KeyCode::PageDown => self.move_sel(10),
@@ -1565,11 +1742,7 @@ impl App {
             KeyCode::Home => self.move_sel(-100_000),
             KeyCode::End => self.move_sel(100_000),
             KeyCode::Tab | KeyCode::BackTab => {
-                let mut panes = vec![];
-                if self.show_projects {
-                    panes.push(Pane::Projects);
-                }
-                panes.push(Pane::Issues);
+                let mut panes = vec![Pane::Issues];
                 if self.show_prs() {
                     panes.push(Pane::Prs);
                 }
@@ -1581,23 +1754,11 @@ impl App {
                 let d = if k.code == KeyCode::Tab { 1 } else { -1 };
                 self.focus = panes[(i + d).rem_euclid(n) as usize];
             }
-            // in the issue list the arrows move between groups; h/l still move between panes
+            // in the issue list ←/→ move between groups; elsewhere they move between panes
             KeyCode::Left if self.focus == Pane::Issues && self.view.group_by() != GroupBy::None => self.jump_group(-1),
             KeyCode::Right if self.focus == Pane::Issues && self.view.group_by() != GroupBy::None => self.jump_group(1),
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.focus = match self.focus {
-                    Pane::Detail => Pane::Issues,
-                    _ if self.show_projects => Pane::Projects,
-                    _ => Pane::Issues,
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.focus = match self.focus {
-                    Pane::Projects => Pane::Issues,
-                    _ if self.show_detail => Pane::Detail,
-                    f => f,
-                }
-            }
+            KeyCode::Left => self.focus = Pane::Issues,
+            KeyCode::Right if self.show_detail => self.focus = Pane::Detail,
             KeyCode::Char('g') => {
                 if !self.has_prs() {
                     self.status = "No GitHub repos for this project (see [github] in the config)".into();
@@ -1618,19 +1779,19 @@ impl App {
             }
             KeyCode::Char('?') => self.show_help = true,
             KeyCode::Char('*') => self.toggle_pin(),
-            KeyCode::Char(c @ '1'..='9') => self.jump_pinned(c as usize - '1' as usize),
-            KeyCode::Char('z') if self.show_projects && self.focus != Pane::Projects => {
-                self.focus = Pane::Projects;
-            }
+            // projects: Alt+1…9 (pinned), Alt+↑/↓; views: 1…9, Alt+] / Alt+[ (plain ] and [ too)
+            KeyCode::Char(c @ '1'..='9') if alt => self.jump_pinned(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='9') => self.switch_view(c as usize - '1' as usize),
+            KeyCode::Char(']') => self.step_view(1),
+            KeyCode::Char('[') => self.step_view(-1),
+            KeyCode::Char('n') => self.view_prompt = Some(ViewPrompt::New(String::new())),
+            KeyCode::Char('N') => self.view_prompt = Some(ViewPrompt::Rename(self.tabs.views[self.tabs.active].name.clone())),
+            KeyCode::Char('D') if self.tabs.views.len() < 2 => self.status = "The last view can't be deleted".into(),
+            KeyCode::Char('D') => self.view_prompt = Some(ViewPrompt::Delete),
             KeyCode::Char('z') => {
                 self.show_projects = !self.show_projects;
                 self.cache.hide_projects = !self.show_projects;
                 self.dirty = true;
-                if self.show_projects {
-                    self.focus = Pane::Projects;
-                } else if self.focus == Pane::Projects {
-                    self.focus = Pane::Issues;
-                }
             }
             KeyCode::Char('/') => {
                 self.focus = Pane::Issues;
@@ -1654,21 +1815,7 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.open_sort(),
-            KeyCode::Char('V') => self.open_group(),
-            // plain sortable list ↔ the last grouping
-            KeyCode::Char('v') => {
-                let to = if self.view.group_by() == GroupBy::None {
-                    GroupBy::parse(&self.view.last_group).filter(|g| *g != GroupBy::None).unwrap_or(GroupBy::Status)
-                } else {
-                    GroupBy::None
-                };
-                self.focus = Pane::Issues;
-                self.set_group(to.name());
-                self.status = match to {
-                    GroupBy::None => "List — t sorts by a column".into(),
-                    g => format!("Grouped by {}", g.name().to_lowercase()),
-                };
-            }
+            KeyCode::Char('v') => self.open_group(),
             KeyCode::Char('x') if self.focus != Pane::Prs => {
                 self.focus = Pane::Issues;
                 self.toggle_fold();
@@ -1708,13 +1855,7 @@ impl App {
                 self.fetch_projects();
                 self.refresh_all();
             }
-            KeyCode::Char('c') => {
-                let keys: Vec<String> = self.visible_issues().iter().map(|i| i.key.clone()).collect();
-                self.mark_seen(&keys);
-                self.dirty = true;
-            }
             KeyCode::Enter => match self.focus {
-                Pane::Projects => self.focus = Pane::Issues,
                 Pane::Issues if self.on_fold() => self.toggle_fold(),
                 _ => self.toggle_detail(),
             },
@@ -1743,6 +1884,7 @@ impl App {
             KeyCode::Enter => {
                 let e = self.order_edit.take().unwrap();
                 e.apply(&mut self.view);
+                self.save_views();
                 self.status = match view::save(&self.view) {
                     Ok(()) => "Saved view.toml".into(),
                     Err(err) => format!("Error saving view: {err}"),
@@ -1791,11 +1933,7 @@ impl App {
             return;
         };
         let Some(i) = self.projects.iter().position(|p| p.key == key) else { return };
-        let cur = self.proj_state.selected().unwrap_or(0) as isize;
-        let prev = self.focus;
-        self.focus = Pane::Projects;
-        self.move_sel(i as isize - cur);
-        self.focus = if prev == Pane::Projects { Pane::Projects } else { Pane::Issues };
+        self.open_project(i);
     }
 
     fn toggle_detail(&mut self) {
