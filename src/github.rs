@@ -54,8 +54,10 @@ pub struct Pr {
 pub struct GitHub {
     http: Http,
     config_token: Option<String>,
-    token: Arc<OnceLock<Result<String, String>>>,
+    token: Arc<OnceLock<String>>,
 }
+
+const UNAUTHORIZED: &str = "GitHub 401: token rejected";
 
 const QUERY: &str = r#"
 query($owner: String!, $name: String!) {
@@ -80,60 +82,76 @@ impl GitHub {
         Ok(Self { http, config_token, token: Arc::new(OnceLock::new()) })
     }
 
-    /// config `github_token` → env GITHUB_TOKEN → `gh auth token` (resolved once).
+    /// config `github_token` → env GITHUB_TOKEN → `gh auth token`. Only a token that was found
+    /// is kept: a failed lookup is retried, so `gh auth login` works without a restart.
     fn token(&self) -> Result<String> {
-        self.token
-            .get_or_init(|| {
-                if let Some(t) = self.config_token.clone().filter(|t| !t.is_empty()) {
-                    return Ok(t);
-                }
-                if let Ok(t) = std::env::var("GITHUB_TOKEN")
-                    && !t.is_empty()
-                {
-                    return Ok(t);
-                }
-                let out = std::process::Command::new("gh")
-                    .args(["auth", "token"])
-                    .output()
-                    .map_err(|_| "no GitHub token: set github_token in the config or install/login gh".to_string())?;
-                let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if t.is_empty() {
-                    return Err("no GitHub token: `gh auth token` returned nothing (run `gh auth login`)".into());
-                }
-                Ok(t)
-            })
-            .clone()
-            .map_err(|e| anyhow!(e))
+        if let Some(t) = self.token.get() {
+            return Ok(t.clone());
+        }
+        let t = self.find_token()?;
+        Ok(self.token.get_or_init(|| t).clone())
     }
 
-    /// Open PRs of `repos` ("owner/name"), newest activity first.
+    fn find_token(&self) -> Result<String> {
+        if let Some(t) = self.config_token.clone().filter(|t| !t.is_empty()) {
+            return Ok(t);
+        }
+        if let Ok(t) = std::env::var("GITHUB_TOKEN")
+            && !t.is_empty()
+        {
+            return Ok(t);
+        }
+        let out = std::process::Command::new("gh")
+            .args(["auth", "token"])
+            .output()
+            .map_err(|_| anyhow!("no GitHub token: set github_token in the config or install/login gh"))?;
+        let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if t.is_empty() {
+            bail!("no GitHub token: `gh auth token` returned nothing (run `gh auth login`)");
+        }
+        Ok(t)
+    }
+
+    /// Open PRs of `repos` ("owner/name"), newest activity first, and one message per repo
+    /// that could not be read: a failing repo doesn't hide the others. An error only when
+    /// the token is missing or rejected, or when no repo could be read.
     /// `known_keys` are Jira project keys used to recognise issue keys.
-    pub fn prs(&self, repos: &[String], known_keys: &[String]) -> Result<Vec<Pr>> {
+    pub fn prs(&self, repos: &[String], known_keys: &[String]) -> Result<(Vec<Pr>, Vec<String>)> {
         let token = self.token()?;
-        let mut out = vec![];
+        let (mut out, mut failed) = (vec![], vec![]);
         for repo in repos {
-            let (owner, name) = repo.split_once('/').ok_or_else(|| anyhow!("bad repo \"{repo}\" (use owner/name)"))?;
-            let res = self
-                .http
-                .post("https://api.github.com/graphql")
-                .bearer_auth(&token)
-                .json(&json!({ "query": QUERY, "variables": { "owner": owner, "name": name } }))
-                .send()?;
-            let status = res.status();
-            if status.as_u16() == 401 {
-                bail!("GitHub 401: token rejected");
-            }
-            let v: Value = res.json().with_context(|| format!("GitHub HTTP {status}"))?;
-            if let Some(errs) = v["errors"].as_array() {
-                let msg: Vec<&str> = errs.iter().filter_map(|e| e["message"].as_str()).collect();
-                bail!("{repo}: {}", msg.join("; "));
-            }
-            let me = v["data"]["viewer"]["login"].as_str().unwrap_or("").to_string();
-            for n in v["data"]["repository"]["pullRequests"]["nodes"].as_array().into_iter().flatten() {
-                out.push(parse_pr(repo, n, &me, known_keys));
+            match self.repo_prs(&token, repo, known_keys) {
+                Ok(prs) => out.extend(prs),
+                Err(e) if e.to_string() == UNAUTHORIZED => return Err(e),
+                Err(e) => failed.push(format!("{repo}: {e}")),
             }
         }
-        Ok(out)
+        if !failed.is_empty() && failed.len() == repos.len() {
+            bail!("{}", failed.join("; "));
+        }
+        Ok((out, failed))
+    }
+
+    fn repo_prs(&self, token: &str, repo: &str, known_keys: &[String]) -> Result<Vec<Pr>> {
+        let (owner, name) = repo.split_once('/').ok_or_else(|| anyhow!("bad repo name (use owner/name)"))?;
+        let res = self
+            .http
+            .post("https://api.github.com/graphql")
+            .bearer_auth(token)
+            .json(&json!({ "query": QUERY, "variables": { "owner": owner, "name": name } }))
+            .send()?;
+        let status = res.status();
+        if status.as_u16() == 401 {
+            bail!(UNAUTHORIZED);
+        }
+        let v: Value = res.json().with_context(|| format!("GitHub HTTP {status}"))?;
+        if let Some(errs) = v["errors"].as_array() {
+            let msg: Vec<&str> = errs.iter().filter_map(|e| e["message"].as_str()).collect();
+            bail!("{}", msg.join("; "));
+        }
+        let me = v["data"]["viewer"]["login"].as_str().unwrap_or("");
+        let nodes = v["data"]["repository"]["pullRequests"]["nodes"].as_array();
+        Ok(nodes.into_iter().flatten().map(|n| parse_pr(repo, n, me, known_keys)).collect())
     }
 }
 

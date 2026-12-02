@@ -21,7 +21,7 @@ pub enum Msg {
     FilterOpts(String, Res<(FilterOpts, Refs)>),
     /// popup id (0 = none), shared reference data
     Refs(u64, Res<Refs>),
-    Prs(String, Res<Vec<Pr>>),
+    Prs(String, Res<(Vec<Pr>, Vec<String>)>),
     Detail(String, Res<Box<Detail>>),
     /// popup id, options cache key, result
     Options(u64, String, Res<(Vec<Opt>, TransMap)>),
@@ -1002,12 +1002,12 @@ impl App {
         let known: Vec<String> = self.projects.iter().map(|p| p.key.clone()).filter(|k| k != MY_WORK).collect();
         let (gh, tx) = (self.gh.clone(), self.tx.clone());
         thread::spawn(move || {
-            let r = gh.prs(&repos, &known).map_err(|e| e.to_string()).map(|mut v| {
+            let r = gh.prs(&repos, &known).map_err(|e| e.to_string()).map(|(mut v, failed)| {
                 if view == MY_WORK {
                     v.retain(|p| p.wants_me || p.mine);
                 }
                 v.sort_by_key(|p| !p.wants_me); // stable: keeps newest-first within groups
-                v
+                (v, failed)
             });
             let _ = tx.send(Msg::Prs(view, r));
         });
@@ -1168,8 +1168,12 @@ impl App {
                 self.prs_loading.remove(&k);
                 self.prs_fresh.insert(k.clone());
                 match r {
-                    Ok(v) => {
+                    Ok((v, failed)) => {
                         self.pr_errors.remove(&k);
+                        // some repos answered: show their PRs and say which ones didn't
+                        if !failed.is_empty() {
+                            self.status = format!("Error (PRs): {}", failed.join("; "));
+                        }
                         self.cache.prs.insert(k.clone(), v.clone());
                         self.prs.insert(k, v);
                         let n = self.visible_prs().len();
