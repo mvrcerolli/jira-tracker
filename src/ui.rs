@@ -28,6 +28,8 @@ const LIST_MIN: u16 = 76;
 const DETAIL_MIN: u16 = 46;
 const PRS_MIN: u16 = 46;
 const LABEL_W: usize = 18;
+/// Second card background, so cards can touch without a gap between them.
+const ZEBRA: Color = Color::Rgb(36, 37, 53);
 
 // ---------- styles ----------
 fn dim() -> Style {
@@ -37,6 +39,11 @@ fn dim() -> Style {
 /// Secondary text inside selectable rows: stays readable on the selection background.
 fn faint() -> Style {
     Style::new().add_modifier(Modifier::DIM)
+}
+
+/// Total width in cells of a run of spans.
+fn spans_width(spans: &[Span]) -> usize {
+    spans.iter().map(|s| s.content.width()).sum()
 }
 
 fn sep() -> Span<'static> {
@@ -49,11 +56,11 @@ fn pane(focused: bool) -> Block<'static> {
 }
 
 /// Border of a popup.
-fn overlay(title: String) -> Block<'static> {
+fn overlay(title: impl Into<String>) -> Block<'static> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(Span::styled(title, Style::new().fg(ACCENT).bold()))
+        .title(Span::styled(title.into(), Style::new().fg(ACCENT).bold()))
 }
 
 /// The name that opens a pane title.
@@ -195,7 +202,7 @@ fn prose(text: &str, width: usize) -> Vec<Line<'static>> {
     for l in text.lines() {
         let t = l.trim_start();
         let title = t.trim_start_matches('#');
-        if t.len() - title.len() > 0 && title.starts_with(' ') {
+        if t.len() > title.len() && title.starts_with(' ') {
             out.extend(wrap(title.trim(), width).into_iter().map(|s| Line::from(Span::styled(s, Style::new().bold()))));
         } else {
             out.extend(wrap(l, width).into_iter().map(Line::raw));
@@ -266,12 +273,10 @@ fn empty_note(f: &mut Frame, area: Rect, msg: &str) {
     f.render_widget(Paragraph::new(Line::from(Span::styled(msg.to_string(), dim()))), r);
 }
 
-/// A main pane has no box around it: a title bar, a blank row, then the content, whose
-/// area is returned. Its last column is kept for the scroll thumb.
 /// Shown at the right of a title bar while the pane loads; turns while the loop wakes every 80 ms.
 fn spinner() -> Span<'static> {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     Span::styled(FRAMES[(ms / 80 % 10) as usize], Style::new().fg(Color::Yellow))
 }
 
@@ -290,13 +295,13 @@ fn frame(f: &mut Frame, area: Rect, focused: bool, left: Vec<Span<'static>>, rig
     if area.height == 0 {
         return area;
     }
-    let bar = Rect { height: 1, ..area };
-    f.render_widget(Block::new().style(Style::new().bg(if focused { RAISED } else { SUNK })), bar);
+    let top = Rect { height: 1, ..area };
+    f.render_widget(Block::new().style(Style::new().bg(if focused { RAISED } else { SUNK })), top);
     if focused {
-        f.render_widget(Paragraph::new(Span::styled("▎", Style::new().fg(ACCENT))), bar);
+        f.render_widget(Paragraph::new(Span::styled("▎", Style::new().fg(ACCENT))), top);
     }
     let row = Rect { x: area.x + 1, width: area.width.saturating_sub(2), height: 1, ..area };
-    let rw = right.iter().map(|s| s.content.width()).sum::<usize>() as u16;
+    let rw = spans_width(&right) as u16;
     let [l, r] = Layout::horizontal([Constraint::Min(0), Constraint::Length(rw.min(row.width / 2))]).spacing(1).areas(row);
     f.render_widget(Paragraph::new(Line::from(left)), l);
     f.render_widget(Paragraph::new(Line::from(right).right_aligned()), r);
@@ -372,7 +377,7 @@ fn plan(app: &App, main: Rect) -> Plan {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let gap = if f.area().height >= 12 { 1 } else { 0 };
+    let gap = u16::from(f.area().height >= 12);
     let [top, main, footer] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).spacing(gap).areas(f.area());
     draw_views(f, app, top);
@@ -384,7 +389,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_issues(f, app, r, p.compact);
     }
     if let Some(r) = p.prs {
-        draw_prs(f, app, r)
+        draw_prs(f, app, r);
     }
     if let Some(r) = p.detail {
         if app.focus == Pane::Prs { draw_pr_detail(f, app, r, p.beside) } else { draw_detail(f, app, r, p.beside) }
@@ -452,7 +457,7 @@ fn draw_view_prompt(f: &mut Frame, app: &App) {
             ],
         ),
     };
-    let w = (body.iter().map(|l| l.width()).max().unwrap_or(0).max(title.width()) as u16 + 6).clamp(40, 70);
+    let w = (body.iter().map(Line::width).max().unwrap_or(0).max(title.width()) as u16 + 6).clamp(40, 70);
     let r = centered(f, w, body.len() as u16 + 2);
     let b = overlay(title).padding(Padding::horizontal(1));
     let inner = b.inner(r);
@@ -609,7 +614,7 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
         Some((ps[0], format!("#{}", ps[0].number), more))
     };
     // sized by every issue of the view, not only the searched ones, so columns don't jump while typing
-    let all = app.current_project().and_then(|p| app.issues.get(&p.key)).map(|v| v.as_slice()).unwrap_or(&[]);
+    let all = app.current_project().and_then(|p| app.issues.get(&p.key)).map(Vec::as_slice).unwrap_or(&[]);
     let longest = all.iter().map(|i| i.summary.width()).max().unwrap_or(0);
     let nat = |c: Col| -> usize {
         let (content, cap) = match c {
@@ -631,13 +636,9 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
         let marked = app.marked.contains(&i.key);
         let mut cells = vec![Cell::from(if marked { "●" } else { " " }).fg(MARK)];
         cells.extend(cols.iter().map(|(c, w)| match c {
-            Col::Key => {
-                Cell::from(i.key.clone()).style(faint())
-            }
+            Col::Key => Cell::from(i.key.clone()).style(faint()),
             Col::Pr => match pr_text(&i.key) {
-                Some((p, num, more)) => {
-                    Cell::from(Line::from(vec![Span::styled(num, review_span(p).style), Span::styled(more, faint())]))
-                }
+                Some((p, num, more)) => Cell::from(Line::from(vec![Span::styled(num, review_span(p).style), Span::styled(more, faint())])),
                 None => Cell::from(""),
             },
             Col::Status => Cell::from(fit(&i.status, *w)).fg(cat_color(&i.cat)),
@@ -772,16 +773,16 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
         .column_spacing(1);
     if list {
         let arrow = if app.sort_desc { " ▼" } else { " ▲" };
-        let names = std::iter::once(Cell::from("")).chain(cols.iter().map(|(c, _)| {
+        let header_cells = std::iter::once(Cell::from("")).chain(cols.iter().map(|(c, _)| {
             if *c == app.sort_col {
                 Cell::from(format!("{}{arrow}", c.name())).style(Style::new().fg(ACCENT).bold())
             } else {
                 Cell::from(c.name()).style(Style::new().fg(Color::Gray).bold())
             }
         }));
-        table = table.header(Row::new(names));
+        table = table.header(Row::new(header_cells));
     }
-    let view = (content.height as usize).saturating_sub(list as usize);
+    let view = (content.height as usize).saturating_sub(usize::from(list));
     // the table scrolls by rows (headers included); the app selects by issue.
     // Never scrolled past the end: folding a group pulls the rows above back in.
     let offset = app.issue_state.offset().min(keep_top).min(total_rows.saturating_sub(view));
@@ -792,12 +793,12 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect, named: bool) {
     let head_w = body.width.saturating_sub(2) as usize;
     for (row, mut spans) in heads {
         if row >= state.offset() && row < state.offset() + view {
-            let y = content.y + (list as u16) + (row - state.offset()) as u16;
+            let y = content.y + u16::from(list) + (row - state.offset()) as u16;
             if Some(row) == state.selected() && active {
                 // on the selection fill: bright, like a selected issue
                 spans = spans.into_iter().map(|s| s.style(Style::new().fg(Color::White).bold())).collect();
             }
-            let used: usize = spans.iter().map(|s| s.content.width()).sum();
+            let used = spans_width(&spans);
             spans.push(Span::styled("─".repeat(head_w.saturating_sub(used)), Style::new().fg(RAISED)));
             f.buffer_mut().set_line(body.x + 1, y, &Line::from(spans), head_w as u16);
         }
@@ -1072,7 +1073,7 @@ fn draw_order_edit(f: &mut Frame, app: &mut App) {
     };
     let longest = e.items.iter().map(|(n, _)| n.width()).max().unwrap_or(0) as u16;
     let r = centered(f, (longest + 12).max(40), (e.items.len() as u16 + 2).clamp(5, 24));
-    let b = overlay(title.to_string()).title_bottom(Line::from(hint.dark_gray()).right_aligned());
+    let b = overlay(title).title_bottom(Line::from(hint.dark_gray()).right_aligned());
     let labels = e.kind == EditKind::Labels;
     let items: Vec<ListItem> = e
         .items
@@ -1207,7 +1208,7 @@ fn draw_help(f: &mut Frame) {
         (50, (left.len() + right.len() + 1) as u16 + 2)
     };
     let r = centered(f, w, h);
-    let b = overlay(concat!(" Keys · jt v", env!("CARGO_PKG_VERSION"), " ").to_string()).title_bottom(Line::from(" any key closes ".dark_gray()).right_aligned());
+    let b = overlay(concat!(" Keys · jt v", env!("CARGO_PKG_VERSION"), " ")).title_bottom(Line::from(" any key closes ".dark_gray()).right_aligned());
     let inner = b.inner(r).inner(Margin::new(1, 0));
     f.render_widget(b, r);
     if two {
@@ -1335,11 +1336,8 @@ fn review_span(p: &Pr) -> Span<'static> {
 
 /// "4/5" colored by the rollup state; falls back to the symbol.
 fn checks_count(p: &Pr) -> Span<'static> {
-    if p.checks_total == 0 {
-        return checks_span(p.checks);
-    }
     let s = checks_span(p.checks);
-    Span::styled(format!("{}/{}", p.checks_ok, p.checks_total), s.style)
+    if p.checks_total == 0 { s } else { Span::styled(format!("{}/{}", p.checks_ok, p.checks_total), s.style) }
 }
 
 fn checks_span(c: Checks) -> Span<'static> {
@@ -1350,9 +1348,6 @@ fn checks_span(c: Checks) -> Span<'static> {
         Checks::None => Span::styled("·", faint()),
     }
 }
-
-/// Second card background, so cards can touch without a gap between them.
-const ZEBRA: Color = Color::Rgb(36, 37, 53);
 
 /// What a PR is waiting on, in a word, and its color.
 fn pr_state(p: &Pr) -> (&'static str, Color) {
@@ -1402,7 +1397,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // "M3System-TSM#492" → "TSM#492" when every repo starts the same way
-    let short = |p: &Pr| p.repo.rsplit('/').next().unwrap_or("").to_string();
+    let short = |p: &Pr| repo_name(p).to_string();
     let prefix = common_prefix(&app.prs.values().flatten().map(short).collect::<Vec<_>>());
     let num = |p: &Pr| if with_repo { format!("{}#{}", &short(p)[prefix..], p.number) } else { format!("#{}", p.number) };
     let pad = |s: &str, w: usize| {
@@ -1410,8 +1405,6 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
         let gap = w.saturating_sub(s.width());
         s + &" ".repeat(gap)
     };
-    let width = |v: &[Span]| v.iter().map(|s| s.content.width()).sum::<usize>();
-
     let w = content.width.saturating_sub(2) as usize;
     // PR number over its issue key, in a column of their own so every title starts at the same place
     let num_w = prs.iter().map(|p| num(p).width().max(p.issue.as_ref().map_or(0, |k| k.width()))).max().unwrap_or(3).clamp(3, 16);
@@ -1445,7 +1438,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                 l2.push(Span::styled(format!(" {}/{}", p.checks_ok, p.checks_total), faint()));
             }
         }
-        let used = width(&l2);
+        let used = spans_width(&l2);
         let who = fit(&p.author, w.saturating_sub(used + 2));
         l2.push(Span::raw(" ".repeat(w.saturating_sub(used + who.width()))));
         l2.push(Span::styled(who, faint()));
@@ -1469,6 +1462,11 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     let total = lines.len();
     f.render_widget(Paragraph::new(lines.into_iter().skip(off).take(view).collect::<Vec<_>>()), rows_of(area));
     scrollbar(f, area, total, view, off, focused);
+}
+
+/// The repository's name without its owner ("org/api" → "api").
+fn repo_name(p: &Pr) -> &str {
+    p.repo.rsplit('/').next().unwrap_or("")
 }
 
 /// Bytes shared by the start of every name, cut back to the last separator ("M3System-").
@@ -1534,7 +1532,7 @@ fn draw_pr_detail(f: &mut Frame, app: &mut App, area: Rect, beside: bool) {
     } else {
         l.extend(prose(&p.body, width));
     }
-    let t = vec![head(format!("{}#{}", p.repo.rsplit('/').next().unwrap_or(""), p.number), true), sep(), plain("pull request")];
+    let t = vec![head(format!("{}#{}", repo_name(&p), p.number), true), sep(), plain("pull request")];
     draw_scrolled(f, area, (t, vec![]), l, &mut app.detail_scroll, true, beside);
 }
 

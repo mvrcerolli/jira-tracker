@@ -30,33 +30,30 @@ pub enum Repos {
     Many(Vec<String>),
 }
 
+impl Repos {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Repos::One(s) => std::slice::from_ref(s),
+            Repos::Many(v) => v,
+        }
+    }
+}
+
 impl Config {
     /// Repos mapped to a Jira project (case-insensitive key).
     pub fn repos_for(&self, project: &str) -> Vec<String> {
         self.github
             .iter()
             .filter(|(k, _)| k.eq_ignore_ascii_case(project))
-            .flat_map(|(_, r)| match r {
-                Repos::One(s) => vec![s.clone()],
-                Repos::Many(v) => v.clone(),
-            })
+            .flat_map(|(_, r)| r.as_slice().to_vec())
             .collect()
     }
 
     /// Every mapped repo, deduplicated.
     pub fn all_repos(&self) -> Vec<String> {
-        let mut out: Vec<String> = vec![];
-        for r in self.github.values() {
-            for s in match r {
-                Repos::One(s) => vec![s.clone()],
-                Repos::Many(v) => v.clone(),
-            } {
-                if !out.contains(&s) {
-                    out.push(s);
-                }
-            }
-        }
+        let mut out: Vec<String> = self.github.values().flat_map(|r| r.as_slice().iter().cloned()).collect();
         out.sort();
+        out.dedup();
         out
     }
 }

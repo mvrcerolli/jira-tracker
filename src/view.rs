@@ -3,7 +3,7 @@
 use ratatui::widgets::ListState;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Col {
@@ -185,13 +185,17 @@ pub fn load() -> View {
     std::fs::read_to_string(path()).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default()
 }
 
-pub fn save(v: &View) -> anyhow::Result<()> {
-    let p = path();
+/// Create the parent directory, then write `v` as TOML.
+fn write_toml<T: Serialize>(p: &Path, v: &T) -> anyhow::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&p, toml::to_string(v)?)?;
+    std::fs::write(p, toml::to_string(v)?)?;
     Ok(())
+}
+
+pub fn save(v: &View) -> anyhow::Result<()> {
+    write_toml(&path(), v)
 }
 
 // ---------- saved views (tabs) ----------
@@ -255,16 +259,11 @@ pub fn load_tabs(v: &View) -> Tabs {
 }
 
 pub fn save_tabs(t: &Tabs) -> anyhow::Result<()> {
-    let p = tabs_path();
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
     let mut t = Tabs { active: t.active, views: t.views.clone() };
     for v in &mut t.views {
         v.filters.retain(|_, f| !f.is_default());
     }
-    std::fs::write(&p, toml::to_string(&t)?)?;
-    Ok(())
+    write_toml(&tabs_path(), &t)
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -382,8 +381,7 @@ mod tests {
 
     #[test]
     fn views_round_trip_through_toml() {
-        let mut f = crate::filter::Filter::default();
-        f.jql = "labels = bug".into();
+        let f = crate::filter::Filter { jql: "labels = bug".into(), ..Default::default() };
         let t = Tabs {
             active: 1,
             views: vec![

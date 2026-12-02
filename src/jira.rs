@@ -2,8 +2,8 @@ use crate::config::Config;
 use anyhow::{Result, bail};
 use reqwest::Method;
 use reqwest::blocking::{Client as Http, Response};
-use serde_json::{Value, json};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Clone)]
 pub struct Client {
@@ -173,10 +173,7 @@ impl Client {
         let msg = serde_json::from_str::<Value>(&body)
             .ok()
             .map(|v| {
-                let mut m: Vec<String> = v["errorMessages"]
-                    .as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default();
+                let mut m = str_list(&v["errorMessages"]);
                 if let Some(o) = v["errors"].as_object() {
                     m.extend(o.iter().map(|(k, v)| format!("{k}: {}", v.as_str().unwrap_or(""))));
                 }
@@ -184,10 +181,10 @@ impl Client {
             })
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| body.chars().take(200).collect());
-        match status.as_u16() {
-            401 => bail!("401 Unauthorized: check email/api_token"),
-            _ => bail!("HTTP {status}: {msg}"),
+        if status.as_u16() == 401 {
+            bail!("401 Unauthorized: check email/api_token");
         }
+        bail!("HTTP {status}: {msg}")
     }
 
     fn get<T: serde::de::DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
@@ -222,12 +219,11 @@ impl Client {
 
     /// Issues matching `jql`, capped at `filter::MAX_ISSUES`.
     pub fn issues(&self, jql: &str) -> Result<Vec<Issue>> {
-        let jql = jql.to_string();
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut q = vec![
-                ("jql", jql.clone()),
+                ("jql", jql.to_string()),
                 ("fields", "summary,status,assignee,reporter,priority,updated,issuetype,labels".into()),
                 ("maxResults", "100".into()),
             ];
@@ -240,10 +236,10 @@ impl Client {
                 out.truncate(crate::filter::MAX_ISSUES);
                 break;
             }
-            match page.next_page_token {
-                Some(t) if !t.is_empty() => token = Some(t),
-                _ => break,
-            }
+            let Some(t) = page.next_page_token.filter(|t| !t.is_empty()) else {
+                break;
+            };
+            token = Some(t);
         }
         Ok(out)
     }
@@ -265,53 +261,19 @@ impl Client {
     /// (status name, is Done category) used in a project, ordered To Do → In Progress → Done.
     pub fn statuses(&self, project: &str) -> Result<Vec<(String, bool)>> {
         let v: Vec<Value> = self.get(&format!("/rest/api/3/project/{project}/statuses"), &[])?;
-        let mut out: Vec<(u8, String)> = vec![];
-        for t in &v {
-            for st in t["statuses"].as_array().into_iter().flatten() {
-                let name = s(&st["name"]);
-                let rank = match st["statusCategory"]["key"].as_str() {
-                    Some("indeterminate") => 1,
-                    Some("done") => 2,
-                    _ => 0,
-                };
-                if !out.iter().any(|(_, n)| *n == name) {
-                    out.push((rank, name));
-                }
-            }
-        }
-        out.sort_by_key(|(r, _)| *r);
-        Ok(out.into_iter().map(|(r, n)| (n, r == 2)).collect())
+        Ok(ordered_statuses(v.iter().flat_map(|t| t["statuses"].as_array().into_iter().flatten())))
     }
 
     /// All statuses on the site: (name, is Done category), To Do → Done.
     pub fn all_statuses(&self) -> Result<Vec<(String, bool)>> {
         let v: Vec<Value> = self.get("/rest/api/3/status", &[])?;
-        let mut out: Vec<(u8, String)> = vec![];
-        for st in &v {
-            let name = s(&st["name"]);
-            let rank = match st["statusCategory"]["key"].as_str() {
-                Some("indeterminate") => 1,
-                Some("done") => 2,
-                _ => 0,
-            };
-            if !out.iter().any(|(_, n)| *n == name) {
-                out.push((rank, name));
-            }
-        }
-        out.sort_by_key(|(r, _)| *r);
-        Ok(out.into_iter().map(|(r, n)| (n, r == 2)).collect())
+        Ok(ordered_statuses(&v))
     }
 
     /// All issue type names on the site.
     pub fn all_issue_types(&self) -> Result<Vec<String>> {
         let v: Vec<Value> = self.get("/rest/api/3/issuetype", &[])?;
-        let mut out: Vec<String> = vec![];
-        for t in &v {
-            let n = s(&t["name"]);
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
+        let mut out = unique_names(&v);
         out.sort();
         Ok(out)
     }
@@ -319,14 +281,7 @@ impl Client {
     /// Issue type names of a project.
     pub fn issue_types(&self, project: &str) -> Result<Vec<String>> {
         let v: Value = self.get(&format!("/rest/api/3/project/{project}"), &[])?;
-        let mut out: Vec<String> = vec![];
-        for t in v["issueTypes"].as_array().into_iter().flatten() {
-            let n = s(&t["name"]);
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        Ok(out)
+        Ok(unique_names(v["issueTypes"].as_array().into_iter().flatten()))
     }
 
     // ---------- edits ----------
@@ -372,7 +327,6 @@ impl Client {
         Ok(out)
     }
 
-
     pub fn assign(&self, key: &str, account_id: Option<&str>) -> Result<()> {
         self.send(
             Method::PUT,
@@ -405,6 +359,45 @@ fn s(v: &Value) -> String {
 
 fn date(v: &Value) -> String {
     v.as_str().map(|d| d.chars().take(16).collect::<String>().replace('T', " ")).unwrap_or_default()
+}
+
+/// Non-string entries are skipped; a missing or non-array value yields an empty list.
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
+}
+
+/// Sort rank of a status's category: To Do = 0, In Progress = 1, Done = 2.
+fn status_rank(st: &Value) -> u8 {
+    match st["statusCategory"]["key"].as_str() {
+        Some("indeterminate") => 1,
+        Some("done") => 2,
+        _ => 0,
+    }
+}
+
+/// Unique statuses by name, ordered To Do → In Progress → Done, as (name, is Done).
+fn ordered_statuses<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<(String, bool)> {
+    let mut out: Vec<(u8, String)> = vec![];
+    for st in items {
+        let name = s(&st["name"]);
+        if !out.iter().any(|(_, n)| *n == name) {
+            out.push((status_rank(st), name));
+        }
+    }
+    out.sort_by_key(|(r, _)| *r);
+    out.into_iter().map(|(r, n)| (n, r == 2)).collect()
+}
+
+/// Unique `name` fields in first-seen order.
+fn unique_names<'a>(items: impl IntoIterator<Item = &'a Value>) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    for t in items {
+        let n = s(&t["name"]);
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,16 +434,14 @@ impl Detail {
         });
         let mut comments: Vec<Comment> = f["comment"]["comments"]
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|c| Comment {
-                        author: name_or(&c["author"], "displayName", "?"),
-                        created: date(&c["created"]),
-                        body: adf_to_text(&c["body"]),
-                    })
-                    .collect()
+            .into_iter()
+            .flatten()
+            .map(|c| Comment {
+                author: name_or(&c["author"], "displayName", "?"),
+                created: date(&c["created"]),
+                body: adf_to_text(&c["body"]),
             })
-            .unwrap_or_default();
+            .collect();
         comments.reverse(); // newest first
         Detail {
             key: s(&v["key"]),
@@ -460,10 +451,7 @@ impl Detail {
             priority: name_or(&f["priority"], "name", "—"),
             assignee: name_or(&f["assignee"], "displayName", "Unassigned"),
             reporter: name_or(&f["reporter"], "displayName", "—"),
-            labels: f["labels"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|l| l.as_str().map(String::from)).collect())
-                .unwrap_or_default(),
+            labels: str_list(&f["labels"]),
             created: date(&f["created"]),
             updated: date(&f["updated"]),
             parent,

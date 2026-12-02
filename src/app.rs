@@ -3,10 +3,9 @@ use crate::filter::{self, Choice, Filter, FilterOpts, FilterPanel, Group, MY_WOR
 use crate::github::{GitHub, Pr};
 use crate::jira::{Cat, Client, Detail, Issue, Project};
 use crate::view::{self, Col, GroupBy, OrderEdit, View};
-use std::collections::BTreeMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -85,6 +84,13 @@ pub struct Section<'a> {
     pub cat: Option<Cat>,
     pub folded: bool,
     pub issues: Vec<&'a Issue>,
+}
+
+impl Section<'_> {
+    /// Rows this group takes in the list: one for a folded header, else one per issue.
+    fn rows(&self) -> usize {
+        if self.folded { 1 } else { self.issues.len() }
+    }
 }
 
 /// "IN REVIEW" / "in Review" → "In review", so the same status reads the same in every project.
@@ -191,6 +197,12 @@ impl Popup {
     pub fn visible(&self) -> Vec<&Opt> {
         let f = self.filter.to_lowercase();
         self.opts.iter().filter(|o| o.label.to_lowercase().contains(&f)).collect()
+    }
+
+    /// Highlight the first visible choice (none when the filter matches nothing).
+    fn select_first_visible(&mut self) {
+        let any = !self.visible().is_empty();
+        self.state.select(any.then_some(0));
     }
 }
 
@@ -471,7 +483,7 @@ impl App {
 
     /// Number of selectable rows: issues, plus one row per folded group.
     fn item_count(&self) -> usize {
-        self.sections().iter().map(|s| if s.folded { 1 } else { s.issues.len() }).sum()
+        self.sections().iter().map(Section::rows).sum()
     }
 
     /// Row of the issue `key`, if it is on screen.
@@ -494,7 +506,7 @@ impl App {
         let sel = self.issue_state.selected()?;
         let mut row = 0;
         for s in self.sections() {
-            let n = if s.folded { 1 } else { s.issues.len() };
+            let n = s.rows();
             if sel < row + n {
                 return Some((s.name, row));
             }
@@ -509,7 +521,7 @@ impl App {
         let mut row = 0;
         for s in self.sections() {
             starts.push(row);
-            row += if s.folded { 1 } else { s.issues.len() };
+            row += s.rows();
         }
         let Some((_, cur)) = self.current_group() else { return };
         let i = starts.iter().position(|r| *r == cur).unwrap_or(0) as isize;
@@ -721,22 +733,10 @@ impl App {
     }
 
     fn open_group(&mut self) {
-        self.popup_seq += 1;
         let cur = self.view.group_by();
         let opts: Vec<Opt> = GroupBy::ALL.iter().map(|g| Opt::new(g.name(), g.name())).collect();
-        let mut state = ListState::default();
-        state.select(GroupBy::ALL.iter().position(|g| *g == cur));
-        self.popup = Some(Popup {
-            id: self.popup_seq,
-            kind: PopKind::Group,
-            targets: vec![],
-            opts,
-            trans: HashMap::new(),
-            filter: String::new(),
-            state,
-            loading: false,
-            error: None,
-        });
+        let selected = GroupBy::ALL.iter().position(|g| *g == cur);
+        self.open_list_popup(PopKind::Group, opts, selected);
     }
 
     fn set_group(&mut self, name: &str) {
@@ -1013,7 +1013,6 @@ impl App {
         });
     }
 
-    /// Open PRs linked to each Jira issue (by key in the PR title or branch), from every cached view.
     /// Focus moved to the PR pane: highlight the selected issue's PR, if it has one.
     fn select_pr_of_issue(&mut self) {
         let Some(key) = self.current_issue_key() else { return };
@@ -1033,6 +1032,7 @@ impl App {
         }
     }
 
+    /// Open PRs linked to each Jira issue (by key in the PR title or branch), from every cached view.
     pub fn prs_by_issue(&self) -> HashMap<&str, Vec<&Pr>> {
         let mut m: HashMap<&str, Vec<&Pr>> = HashMap::new();
         let mut seen = HashSet::new();
@@ -1048,14 +1048,18 @@ impl App {
 
     fn open_pr(&mut self) {
         if let Some(p) = self.pr_state.selected().and_then(|i| self.visible_prs().get(i)).cloned() {
-            self.status = match open::that_detached(&p.url) {
-                Ok(_) => format!("Opened #{}", p.number),
-                Err(e) => format!("Error: couldn't open browser: {e}"),
-            };
+            self.open_in_browser(&p.url, format!("Opened #{}", p.number));
         }
     }
 
-    /// Called every loop iteration: lazily loads the detail of the selected issue (debounced).
+    /// Open `url` in the browser; `opened` is the status line when that works.
+    fn open_in_browser(&mut self, url: &str, opened: String) {
+        self.status = match open::that_detached(url) {
+            Ok(_) => opened,
+            Err(e) => format!("Error: couldn't open browser: {e}"),
+        };
+    }
+
     /// Something is loading (a spinner turns) or a short timer is about to fire: the main
     /// loop then wakes often instead of once a second.
     pub fn animating(&self) -> bool {
@@ -1067,6 +1071,7 @@ impl App {
             || self.key_changed_at.elapsed() < Duration::from_millis(300)
     }
 
+    /// Called every loop iteration: lazily loads the detail of the selected issue (debounced).
     pub fn tick(&mut self) {
         if self.focus == Pane::Prs && !self.show_prs() {
             self.focus = Pane::Issues;
@@ -1363,7 +1368,6 @@ impl App {
         self.detail_scroll = (self.detail_scroll as isize + delta).clamp(0, u16::MAX as isize) as u16;
     }
 
-    // ---------- edit popups ----------
     // ---------- filter panel ----------
     fn open_filter(&mut self) {
         let Some(project) = self.current_project().map(|p| p.key.clone()) else { return };
@@ -1385,7 +1389,7 @@ impl App {
             KeyCode::Char('r') if ctrl => fp.draft.reset(g),
             KeyCode::Tab | KeyCode::BackTab => fp.in_opts = !fp.in_opts,
             KeyCode::Right => fp.in_opts = true,
-            KeyCode::Left if fp.in_opts && !(g == Group::Jql) => fp.in_opts = false,
+            KeyCode::Left if fp.in_opts && g != Group::Jql => fp.in_opts = false,
             KeyCode::Left if !fp.in_opts => {}
             KeyCode::Up | KeyCode::Down | KeyCode::Char('k') | KeyCode::Char('j')
                 if !fp.in_opts =>
@@ -1472,8 +1476,25 @@ impl App {
         Some(out)
     }
 
-    fn open_sort(&mut self) {
+    /// Open a popup that picks from a fixed list (no Jira call, nothing to refresh).
+    fn open_list_popup(&mut self, kind: PopKind, opts: Vec<Opt>, selected: Option<usize>) {
         self.popup_seq += 1;
+        let mut state = ListState::default();
+        state.select(selected);
+        self.popup = Some(Popup {
+            id: self.popup_seq,
+            kind,
+            targets: vec![],
+            opts,
+            trans: HashMap::new(),
+            filter: String::new(),
+            state,
+            loading: false,
+            error: None,
+        });
+    }
+
+    fn open_sort(&mut self) {
         let cols: Vec<Col> = self.view.shown_cols().into_iter().filter(|c| c.sortable()).collect();
         let opts: Vec<Opt> = cols
             .iter()
@@ -1487,19 +1508,7 @@ impl App {
             })
             .collect();
         let cur = cols.iter().position(|c| *c == self.sort_col).or(Some(0));
-        let mut state = ListState::default();
-        state.select(cur);
-        self.popup = Some(Popup {
-            id: self.popup_seq,
-            kind: PopKind::Sort,
-            targets: vec![],
-            opts,
-            trans: HashMap::new(),
-            filter: String::new(),
-            state,
-            loading: false,
-            error: None,
-        });
+        self.open_list_popup(PopKind::Sort, opts, cur);
     }
 
     fn set_sort(&mut self, name: &str) {
@@ -1566,7 +1575,8 @@ impl App {
         if cached.as_ref().is_some_and(|(o, _)| !o.is_empty()) {
             state.select(Some(0));
         }
-        let (opts, trans) = cached.clone().unwrap_or_default();
+        let loading = cached.is_none();
+        let (opts, trans) = cached.unwrap_or_default();
         self.popup = Some(Popup {
             id,
             kind,
@@ -1575,7 +1585,7 @@ impl App {
             trans,
             filter: String::new(),
             state,
-            loading: cached.is_none(),
+            loading,
             error: None,
         });
         // always refresh in the background; cached choices are shown meanwhile
@@ -1604,11 +1614,11 @@ impl App {
             KeyCode::Char('n') if ctrl => sel_step(&mut p.state, n, 1),
             KeyCode::Backspace => {
                 p.filter.pop();
-                p.state.select(if p.visible().is_empty() { None } else { Some(0) });
+                p.select_first_visible();
             }
             KeyCode::Char(c) if !ctrl => {
                 p.filter.push(c);
-                p.state.select(if p.visible().is_empty() { None } else { Some(0) });
+                p.select_first_visible();
             }
             KeyCode::Enter => {
                 let Some(opt) = p.state.selected().and_then(|i| p.visible().get(i).map(|o| (*o).clone())) else {
@@ -1823,7 +1833,7 @@ impl App {
             KeyCode::Char('X') => self.unfold_all(),
             KeyCode::Char('C') => self.order_edit = Some(OrderEdit::columns(&self.view)),
             KeyCode::Char('L') => {
-                let mut seen: Vec<String> = self.issues.values().flatten().flat_map(|i| i.labels.clone()).collect();
+                let mut seen: Vec<String> = self.issues.values().flatten().flat_map(|i| i.labels.iter().cloned()).collect();
                 seen.sort_by_key(|l| l.to_lowercase());
                 let e = OrderEdit::labels(&self.view, seen);
                 if e.items.is_empty() {
@@ -1947,10 +1957,7 @@ impl App {
     fn open_selected(&mut self) {
         if let Some(key) = self.current_issue_key() {
             let url = self.client.browse_url(&key);
-            self.status = match open::that_detached(&url) {
-                Ok(_) => format!("Opened {key}"),
-                Err(e) => format!("Error: couldn't open browser: {e}"),
-            };
+            self.open_in_browser(&url, format!("Opened {key}"));
         }
     }
 }

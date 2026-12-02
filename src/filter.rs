@@ -140,7 +140,7 @@ impl Filter {
         let v = match g {
             Group::Status => {
                 // First change turns the default into an explicit list.
-                self.statuses.get_or_insert_with(|| opts.map(|o| o.not_done()).unwrap_or_default())
+                self.statuses.get_or_insert_with(|| opts.map(FilterOpts::not_done).unwrap_or_default())
             }
             Group::Assignee => &mut self.assignees,
             Group::Priority => &mut self.priorities,

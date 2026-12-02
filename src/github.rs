@@ -156,16 +156,16 @@ fn parse_pr(repo: &str, n: &Value, me: &str, known: &[String]) -> Pr {
         Some("REVIEW_REQUIRED") => Review::Required,
         _ => Review::None,
     };
-    let checks = match n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"].as_str() {
+    let rollup = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
+    let checks = match rollup["state"].as_str() {
         Some("SUCCESS") => Checks::Pass,
-        Some("FAILURE") | Some("ERROR") => Checks::Fail,
-        Some("PENDING") | Some("EXPECTED") => Checks::Pending,
+        Some("FAILURE" | "ERROR") => Checks::Fail,
+        Some("PENDING" | "EXPECTED") => Checks::Pending,
         _ => Checks::None,
     };
     let (mut checks_ok, mut checks_total) = (0u32, 0u32);
-    let ctx = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"];
     for list in ["checkRunCountsByState", "statusContextCountsByState"] {
-        for c in ctx[list].as_array().into_iter().flatten() {
+        for c in rollup["contexts"][list].as_array().into_iter().flatten() {
             let k = c["count"].as_u64().unwrap_or(0) as u32;
             checks_total += k;
             if matches!(c["state"].as_str(), Some("SUCCESS" | "NEUTRAL" | "SKIPPED")) {
@@ -202,26 +202,27 @@ pub fn find_issue_key(s: &str, known: &[String]) -> Option<String> {
     let up: Vec<char> = s.to_uppercase().chars().collect();
     let mut i = 0;
     while i < up.len() {
-        let start_ok = i == 0 || !up[i - 1].is_ascii_alphanumeric();
-        if start_ok && up[i].is_ascii_alphabetic() {
-            let mut j = i;
-            while j < up.len() && up[j].is_ascii_alphanumeric() {
-                j += 1;
-            }
-            if j < up.len() && up[j] == '-' {
-                let mut k = j + 1;
-                while k < up.len() && up[k].is_ascii_digit() {
-                    k += 1;
-                }
-                let key: String = up[i..j].iter().collect();
-                if k > j + 1 && known.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
-                    return Some(format!("{key}-{}", up[j + 1..k].iter().collect::<String>()));
-                }
-            }
-            i = j.max(i + 1);
-        } else {
+        let starts_word = i == 0 || !up[i - 1].is_ascii_alphanumeric();
+        if !starts_word || !up[i].is_ascii_alphabetic() {
             i += 1;
+            continue;
         }
+        // The alphanumeric run starting at i is at least one char, so j > i.
+        let mut j = i;
+        while j < up.len() && up[j].is_ascii_alphanumeric() {
+            j += 1;
+        }
+        if j < up.len() && up[j] == '-' {
+            let mut k = j + 1;
+            while k < up.len() && up[k].is_ascii_digit() {
+                k += 1;
+            }
+            let key: String = up[i..j].iter().collect();
+            if k > j + 1 && known.iter().any(|p| p.eq_ignore_ascii_case(&key)) {
+                return Some(format!("{key}-{}", up[j + 1..k].iter().collect::<String>()));
+            }
+        }
+        i = j;
     }
     None
 }

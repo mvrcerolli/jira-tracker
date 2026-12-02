@@ -2,13 +2,12 @@
 use crate::app::{Opt, TransMap};
 use crate::filter::FilterOpts;
 use crate::github::Pr;
-use crate::jira::Detail;
-use crate::jira::{Issue, Project};
+use crate::jira::{Detail, Issue, Project};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -99,7 +98,7 @@ pub fn save(c: &mut Cache, wait: bool) {
     let Ok(b) = serde_json::to_vec(c) else { return };
     let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let write = move || {
-        let mut last = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = WRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
         if *last > seq {
             return; // a newer save already landed
         }
