@@ -49,6 +49,9 @@ pub struct Cache {
     pub me: Option<(String, String)>,
     /// PR pane hidden (`g`)
     pub hide_prs: bool,
+    /// projects sidebar hidden (`z`)
+    #[serde(default)]
+    pub hide_projects: bool,
 }
 
 /// Keep at most this many cached lists (newest first).

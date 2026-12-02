@@ -1,8 +1,8 @@
 use crate::cache::{self, Cache};
 use crate::filter::{self, Choice, Filter, FilterOpts, FilterPanel, Group, MY_WORK};
 use crate::github::{GitHub, Pr};
-use crate::jira::{Client, Detail, Issue, Project};
-use crate::view::{self, Col, OrderEdit, View};
+use crate::jira::{Cat, Client, Detail, Issue, Project};
+use crate::view::{self, Col, GroupBy, OrderEdit, View};
 use std::collections::BTreeMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
@@ -68,17 +68,53 @@ pub enum PopKind {
     Assignee,
     Priority,
     Sort,
+    Group,
+}
+
+/// One group of the issue list; `name` is empty when the list isn't grouped.
+pub struct Section<'a> {
+    pub name: String,
+    pub cat: Option<Cat>,
+    pub folded: bool,
+    pub issues: Vec<&'a Issue>,
+}
+
+/// "IN REVIEW" / "in Review" → "In review", so the same status reads the same in every project.
+fn tidy(s: &str) -> String {
+    let l = s.trim().to_lowercase();
+    let mut c = l.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// Order of a status group: what is moving first, then what is next, the backlog last.
+/// The name decides before Jira's category, which differs between projects for the same status.
+fn status_rank(name: &str, cat: &Cat) -> usize {
+    let l = name.to_lowercase();
+    if l.contains("backlog") || l.contains("parking") {
+        2
+    } else if matches!(l.as_str(), "to do" | "todo" | "open" | "new") {
+        1
+    } else {
+        match cat {
+            Cat::Doing => 0,
+            Cat::Todo => 1,
+            Cat::Done => 3,
+        }
+    }
 }
 
 fn key_num(k: &str) -> u64 {
     k.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
-fn cat_rank(c: &crate::jira::Cat) -> u8 {
+fn cat_rank(c: &Cat) -> u8 {
     match c {
-        crate::jira::Cat::Todo => 0,
-        crate::jira::Cat::Doing => 1,
-        crate::jira::Cat::Done => 2,
+        Cat::Todo => 0,
+        Cat::Doing => 1,
+        Cat::Done => 2,
     }
 }
 
@@ -311,6 +347,8 @@ impl App {
         self.cache.options.retain(|k, _| k.starts_with("status2:"));
         self.sync_refs();
         self.details = self.cache.details.clone();
+        self.show_projects = !self.cache.hide_projects;
+        self.focus = if self.show_projects { Pane::Projects } else { Pane::Issues };
         if self.cache.me.is_none() {
             self.spawn(|c| Msg::Me(c.myself().map_err(|e| e.to_string())));
         }
@@ -371,7 +409,221 @@ impl App {
         self.proj_state.selected().and_then(|i| self.projects.get(i))
     }
 
+    /// The issues on screen, in order (those of folded groups left out).
     pub fn visible_issues(&self) -> Vec<&Issue> {
+        self.sections().into_iter().filter(|s| !s.folded).flat_map(|s| s.issues).collect()
+    }
+
+    /// Order and title of the group an issue belongs to.
+    fn group_of(&self, i: &Issue, by: GroupBy) -> ((usize, String), String) {
+        let low = |s: &str| s.to_lowercase();
+        match by {
+            GroupBy::None => ((0, String::new()), String::new()),
+            GroupBy::Status => {
+                let name = tidy(&i.status);
+                ((status_rank(&name, &i.cat), low(&name)), name)
+            }
+            GroupBy::Project => {
+                let key = i.key.rsplit_once('-').map_or(i.key.as_str(), |(k, _)| k);
+                let name = match self.projects.iter().find(|p| p.key == key) {
+                    Some(p) => format!("{key} {}", p.name),
+                    None => key.to_string(),
+                };
+                ((0, low(key)), name)
+            }
+            GroupBy::Priority => ((6 - prio_rank(&i.priority) as usize, low(&i.priority)), tidy(&i.priority)),
+            GroupBy::Assignee if i.assignee == "—" => ((1, String::new()), "Unassigned".into()),
+            GroupBy::Assignee => ((0, low(&i.assignee)), i.assignee.clone()),
+            GroupBy::Label => match self.view.sorted_labels(&i.labels).first() {
+                Some(l) => (self.view.rank(l), l.to_string()),
+                None => ((usize::MAX, "\u{10FFFF}".into()), "No label".into()),
+            },
+            GroupBy::Type => ((0, low(&i.issuetype)), i.issuetype.clone()),
+        }
+    }
+
+    /// The issue list split into its groups. A search looks inside folded groups too.
+    pub fn sections(&self) -> Vec<Section<'_>> {
+        let by = self.view.group_by();
+        let mut out: Vec<((usize, String), Section)> = vec![];
+        for i in self.sorted_issues() {
+            let (rank, name) = self.group_of(i, by);
+            match out.iter_mut().find(|(_, s)| s.name.eq_ignore_ascii_case(&name)) {
+                Some((r, s)) => {
+                    s.issues.push(i);
+                    if rank < *r {
+                        *r = rank;
+                    }
+                }
+                None => {
+                    let folded = by != GroupBy::None && self.filter.is_empty() && self.view.is_folded(&name);
+                    out.push((rank, Section { name, cat: None, folded, issues: vec![i] }));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.into_iter()
+            .map(|((rank, _), mut s)| {
+                if by == GroupBy::Status {
+                    s.cat = Some(match rank {
+                        0 => Cat::Doing,
+                        3 => Cat::Done,
+                        _ => Cat::Todo,
+                    });
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// Number of selectable rows: issues, plus one row per folded group.
+    fn item_count(&self) -> usize {
+        self.sections().iter().map(|s| if s.folded { 1 } else { s.issues.len() }).sum()
+    }
+
+    /// Row of the issue `key`, if it is on screen.
+    fn row_of(&self, key: &str) -> Option<usize> {
+        let mut row = 0;
+        for s in self.sections() {
+            if s.folded {
+                row += 1;
+            } else if let Some(i) = s.issues.iter().position(|i| i.key == key) {
+                return Some(row + i);
+            } else {
+                row += s.issues.len();
+            }
+        }
+        None
+    }
+
+    /// The group the selection is in, and the row that group starts at.
+    fn current_group(&self) -> Option<(String, usize)> {
+        let sel = self.issue_state.selected()?;
+        let mut row = 0;
+        for s in self.sections() {
+            let n = if s.folded { 1 } else { s.issues.len() };
+            if sel < row + n {
+                return Some((s.name, row));
+            }
+            row += n;
+        }
+        None
+    }
+
+    /// Select the first row of the next (`dir` > 0) or previous group.
+    fn jump_group(&mut self, dir: isize) {
+        let mut starts = vec![];
+        let mut row = 0;
+        for s in self.sections() {
+            starts.push(row);
+            row += if s.folded { 1 } else { s.issues.len() };
+        }
+        let Some((_, cur)) = self.current_group() else { return };
+        let i = starts.iter().position(|r| *r == cur).unwrap_or(0) as isize;
+        if let Some(r) = starts.get((i + dir).max(0) as usize) {
+            self.issue_state.select(Some(*r));
+        }
+    }
+
+    fn save_view(&mut self) {
+        if let Err(e) = view::save(&self.view) {
+            self.status = format!("Error saving view: {e}");
+        }
+    }
+
+    /// Fold or unfold the group under the selection.
+    fn toggle_fold(&mut self) {
+        if self.view.group_by() == GroupBy::None {
+            self.status = "The list isn't grouped — v groups it again, V picks a grouping".into();
+            return;
+        }
+        if !self.filter.is_empty() {
+            self.status = "Groups stay open while searching".into();
+            return;
+        }
+        let Some((name, row)) = self.current_group() else { return };
+        if self.view.is_folded(&name) {
+            self.view.folded.retain(|g| g.to_lowercase() != name.to_lowercase());
+        } else {
+            self.view.folded.push(name.to_lowercase());
+        }
+        // the group starts at the same row either way
+        self.issue_state.select(Some(row));
+        self.save_view();
+    }
+
+    fn unfold_all(&mut self) {
+        let keep = self.current_issue_key();
+        let group = self.current_group().map(|(g, _)| g);
+        self.view.folded.clear();
+        let row = keep.and_then(|k| self.row_of(&k)).or_else(|| {
+            // was on a folded header: go to that group's first issue
+            let mut row = 0;
+            for s in self.sections() {
+                if Some(&s.name) == group.as_ref() {
+                    return Some(row);
+                }
+                row += s.issues.len();
+            }
+            None
+        });
+        self.issue_state.select(row);
+        self.clamp_issue();
+        self.save_view();
+    }
+
+    fn open_group(&mut self) {
+        self.popup_seq += 1;
+        let cur = self.view.group_by();
+        let opts: Vec<Opt> = GroupBy::ALL.iter().map(|g| Opt::new(g.name(), g.name())).collect();
+        let mut state = ListState::default();
+        state.select(GroupBy::ALL.iter().position(|g| *g == cur));
+        self.popup = Some(Popup {
+            id: self.popup_seq,
+            kind: PopKind::Group,
+            targets: vec![],
+            opts,
+            trans: HashMap::new(),
+            filter: String::new(),
+            state,
+            loading: false,
+            error: None,
+        });
+    }
+
+    fn set_group(&mut self, name: &str) {
+        let Some(by) = GroupBy::parse(name) else { return };
+        let keep = self.current_issue_key();
+        if by != self.view.group_by() {
+            self.view.group = by.name().to_string();
+            self.view.folded.clear();
+        }
+        if by != GroupBy::None {
+            self.view.last_group = by.name().to_string();
+        }
+        self.issue_state.select(keep.and_then(|k| self.row_of(&k)));
+        self.clamp_issue();
+        self.save_view();
+    }
+
+    /// The selected row, when it is the header of a folded group.
+    pub fn on_fold(&self) -> bool {
+        let Some(sel) = self.issue_state.selected() else { return false };
+        let mut row = 0;
+        for s in self.sections() {
+            if s.folded {
+                if sel == row {
+                    return true;
+                }
+                row += 1;
+            } else {
+                row += s.issues.len();
+            }
+        }
+        false
+    }
+
+    fn sorted_issues(&self) -> Vec<&Issue> {
         let Some(p) = self.current_project() else { return vec![] };
         let Some(list) = self.issues.get(&p.key) else { return vec![] };
         let f = self.filter.to_lowercase();
@@ -406,9 +658,20 @@ impl App {
     }
 
     pub fn current_issue_key(&self) -> Option<String> {
-        self.issue_state
-            .selected()
-            .and_then(|i| self.visible_issues().get(i).map(|x| x.key.clone()))
+        let mut sel = self.issue_state.selected()?;
+        for s in self.sections() {
+            if s.folded {
+                if sel == 0 {
+                    return None;
+                }
+                sel -= 1;
+            } else if sel < s.issues.len() {
+                return Some(s.issues[sel].key.clone());
+            } else {
+                sel -= s.issues.len();
+            }
+        }
+        None
     }
 
     /// Marked issues, or the selected one if nothing is marked.
@@ -620,7 +883,7 @@ impl App {
         else {
             return;
         };
-        if let Some(i) = self.visible_issues().iter().position(|x| x.key == key) {
+        if let Some(i) = self.row_of(&key) {
             self.issue_state.select(Some(i));
         }
     }
@@ -864,9 +1127,9 @@ impl App {
                     Edit::Status(to) if !to.is_empty() => {
                         i.status = to.clone();
                         if done.contains(to) {
-                            i.cat = crate::jira::Cat::Done;
-                        } else if known.contains(to) && i.cat == crate::jira::Cat::Done {
-                            i.cat = crate::jira::Cat::Todo;
+                            i.cat = Cat::Done;
+                        } else if known.contains(to) && i.cat == Cat::Done {
+                            i.cat = Cat::Todo;
                         }
                     }
                     Edit::Assignee { id, name } => {
@@ -881,7 +1144,7 @@ impl App {
     }
 
     fn clamp_issue(&mut self) {
-        let n = self.visible_issues().len();
+        let n = self.item_count();
         let sel = match (n, self.issue_state.selected()) {
             (0, _) => None,
             (_, Some(i)) => Some(i.min(n - 1)),
@@ -910,7 +1173,7 @@ impl App {
                 }
             }
             Pane::Issues => {
-                let n = self.visible_issues().len();
+                let n = self.item_count();
                 if n == 0 {
                     return;
                 }
@@ -1046,7 +1309,7 @@ impl App {
 
     fn open_sort(&mut self) {
         self.popup_seq += 1;
-        let cols: Vec<Col> = self.view.cols().into_iter().filter(|c| c.sortable()).collect();
+        let cols: Vec<Col> = self.view.shown_cols().into_iter().filter(|c| c.sortable()).collect();
         let opts: Vec<Opt> = cols
             .iter()
             .map(|c| {
@@ -1085,7 +1348,7 @@ impl App {
             self.sort_desc = matches!(col, Col::Key | Col::Priority);
         }
         if let Some(k) = keep {
-            let pos = self.visible_issues().iter().position(|i| i.key == k);
+            let pos = self.row_of(&k);
             self.issue_state.select(pos);
         }
     }
@@ -1193,9 +1456,10 @@ impl App {
     }
 
     fn apply(&mut self, p: Popup, opt: Opt) {
-        if p.kind == PopKind::Sort {
-            self.set_sort(&opt.value);
-            return;
+        match p.kind {
+            PopKind::Sort => return self.set_sort(&opt.value),
+            PopKind::Group => return self.set_group(&opt.value),
+            _ => {}
         }
         if self.current_project().is_none() {
             return;
@@ -1216,7 +1480,7 @@ impl App {
                 Edit::Assignee { id: opt.value.clone(), name }
             }
             PopKind::Priority => Edit::Priority(opt.label.clone()),
-            PopKind::Sort => Edit::None,
+            PopKind::Sort | PopKind::Group => Edit::None,
         };
         self.spawn(move |c| {
             let t0 = Instant::now();
@@ -1227,7 +1491,7 @@ impl App {
                 },
                 PopKind::Assignee => c.assign(key, (!opt.value.is_empty()).then_some(opt.value.as_str())),
                 PopKind::Priority => c.set_priority(key, &opt.value),
-                PopKind::Sort => Ok(()),
+                PopKind::Sort | PopKind::Group => Ok(()),
             });
             let (mut ok_keys, mut errs) = (vec![], vec![]);
             for (key, r) in targets.iter().zip(results) {
@@ -1317,6 +1581,9 @@ impl App {
                 let d = if k.code == KeyCode::Tab { 1 } else { -1 };
                 self.focus = panes[(i + d).rem_euclid(n) as usize];
             }
+            // in the issue list the arrows move between groups; h/l still move between panes
+            KeyCode::Left if self.focus == Pane::Issues && self.view.group_by() != GroupBy::None => self.jump_group(-1),
+            KeyCode::Right if self.focus == Pane::Issues && self.view.group_by() != GroupBy::None => self.jump_group(1),
             KeyCode::Char('h') | KeyCode::Left => {
                 self.focus = match self.focus {
                     Pane::Detail => Pane::Issues,
@@ -1357,6 +1624,8 @@ impl App {
             }
             KeyCode::Char('z') => {
                 self.show_projects = !self.show_projects;
+                self.cache.hide_projects = !self.show_projects;
+                self.dirty = true;
                 if self.show_projects {
                     self.focus = Pane::Projects;
                 } else if self.focus == Pane::Projects {
@@ -1385,6 +1654,26 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.open_sort(),
+            KeyCode::Char('V') => self.open_group(),
+            // plain sortable list ↔ the last grouping
+            KeyCode::Char('v') => {
+                let to = if self.view.group_by() == GroupBy::None {
+                    GroupBy::parse(&self.view.last_group).filter(|g| *g != GroupBy::None).unwrap_or(GroupBy::Status)
+                } else {
+                    GroupBy::None
+                };
+                self.focus = Pane::Issues;
+                self.set_group(to.name());
+                self.status = match to {
+                    GroupBy::None => "List — t sorts by a column".into(),
+                    g => format!("Grouped by {}", g.name().to_lowercase()),
+                };
+            }
+            KeyCode::Char('x') if self.focus != Pane::Prs => {
+                self.focus = Pane::Issues;
+                self.toggle_fold();
+            }
+            KeyCode::Char('X') => self.unfold_all(),
             KeyCode::Char('C') => self.order_edit = Some(OrderEdit::columns(&self.view)),
             KeyCode::Char('L') => {
                 let mut seen: Vec<String> = self.issues.values().flatten().flat_map(|i| i.labels.clone()).collect();
@@ -1426,6 +1715,7 @@ impl App {
             }
             KeyCode::Enter => match self.focus {
                 Pane::Projects => self.focus = Pane::Issues,
+                Pane::Issues if self.on_fold() => self.toggle_fold(),
                 _ => self.toggle_detail(),
             },
             KeyCode::Char('o') if self.focus == Pane::Prs => self.open_pr(),
@@ -1619,4 +1909,20 @@ fn projects_of(keys: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_read_the_same_in_every_project() {
+        assert_eq!(tidy("IN REVIEW"), "In review");
+        assert_eq!(tidy(" in Review "), "In review");
+        // "TO DO" is "in progress" for Jira in some projects: it still sorts as to-do
+        assert_eq!(status_rank("To do", &Cat::Doing), status_rank("To do", &Cat::Todo));
+        let order = [("In progress", Cat::Doing), ("To do", Cat::Doing), ("Backlog", Cat::Todo), ("Done", Cat::Done)];
+        let ranks: Vec<usize> = order.iter().map(|(n, c)| status_rank(n, c)).collect();
+        assert!(ranks.is_sorted() && ranks[0] < ranks[1]);
+    }
 }

@@ -45,6 +45,10 @@ Press `?` inside jt for the full list.
 | `/` | text filter |
 | `f` | filters (status, assignee, priority, type, JQL), saved per project |
 | `t` | sort by column |
+| `V` | plain list, or group by status, project, priority, assignee, label or type |
+| `v` | switch between the plain list and the last grouping |
+| `x` / `X` | fold the group under the cursor / unfold all (`Enter` opens a folded group) |
+| `←` / `→` | in the issue list: previous / next group (`h`/`l` still switch pane) |
 | `C` | columns: reorder (`←`/`→` or `J`/`K`), show / hide (`Space`) |
 | `L` | label priority: reorder, hide labels |
 | `e` | edit the config in `$EDITOR` (add repos…); reloads on save |
@@ -55,7 +59,16 @@ Press `?` inside jt for the full list.
 | `r` / `R` | refresh project + PRs / everything |
 | `Ctrl+c` | quit |
 
-- **Layout** follows the terminal width: columns size to their content and the least important ones give way to the summary; a narrow window shrinks the sidebar to project keys and moves the detail under the list. The footer shows the keys for the focused pane.
+- **Groups** — the list is split by status (in progress first, backlog last), so the status isn't
+  repeated on every row. `V` groups by project, priority, assignee, label or type instead, or
+  shows a plain **List** with column names and the sort marked on one (`t`); `v` switches between
+  the list and the last grouping. `x` folds the group under the cursor, `Enter` on a folded group
+  opens it, `X` opens all. The choice is kept in `view.toml` (`group`).
+  The priority most issues share is left blank: only the exceptions are written out.
+- **Layout** — no boxes: each pane has a title bar (lit for the focused one), and the sidebar
+  and detail sit on a darker surface. Columns size to their content and the least
+  important ones give way to the summary; a narrow window moves the detail under the list. The
+  footer shows only the few keys for the focused pane (`?` lists all).
 - **◎ My work** (top of the sidebar): everything assigned to you across all projects.
 - **Cache:** jt opens instantly with the last data (`~/.cache/jt/cache.json`, `%LOCALAPPDATA%\jt\cache.json` on Windows) and refreshes in the background.
 - **Auto-refresh** every `refresh_minutes` (default 5). Issues new or changed since you last looked show `◆`; the sidebar shows `+N` per project. Moving the cursor onto an issue marks it seen.

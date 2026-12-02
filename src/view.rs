@@ -44,9 +44,71 @@ impl Col {
     }
 }
 
+/// What the issue list is grouped by (`v`).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub enum GroupBy {
+    None,
+    Status,
+    Project,
+    Priority,
+    Assignee,
+    Label,
+    Type,
+}
+
+impl GroupBy {
+    pub const ALL: [GroupBy; 7] = [
+        GroupBy::None,
+        GroupBy::Status,
+        GroupBy::Project,
+        GroupBy::Priority,
+        GroupBy::Assignee,
+        GroupBy::Label,
+        GroupBy::Type,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupBy::None => "List",
+            GroupBy::Status => "Status",
+            GroupBy::Project => "Project",
+            GroupBy::Priority => "Priority",
+            GroupBy::Assignee => "Assignee",
+            GroupBy::Label => "Label",
+            GroupBy::Type => "Type",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<GroupBy> {
+        let s = s.trim();
+        // "None" is what the list mode was called before
+        if s.eq_ignore_ascii_case("none") {
+            return Some(GroupBy::None);
+        }
+        GroupBy::ALL.into_iter().find(|g| g.name().eq_ignore_ascii_case(s))
+    }
+
+    /// The column that repeats the group's name on every row.
+    pub fn col(self) -> Option<Col> {
+        match self {
+            GroupBy::Status => Some(Col::Status),
+            GroupBy::Priority => Some(Col::Priority),
+            GroupBy::Assignee => Some(Col::Assignee),
+            GroupBy::Type => Some(Col::Type),
+            GroupBy::None | GroupBy::Project | GroupBy::Label => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct View {
+    /// what the list is grouped by: Status, Project, Priority, Assignee, Label, Type, or List (no groups)
+    pub group: String,
+    /// the grouping `V` returns to from the plain list
+    pub last_group: String,
+    /// folded groups (lowercase names)
+    pub folded: Vec<String>,
     /// visible columns, in order (columns not listed are hidden)
     pub columns: Vec<String>,
     /// labels, most important first; unlisted labels come after, A→Z
@@ -58,7 +120,14 @@ pub struct View {
 impl Default for View {
     fn default() -> Self {
         let cols = [Col::Key, Col::Pr, Col::Status, Col::Priority, Col::Assignee, Col::Labels, Col::Summary];
-        Self { columns: cols.iter().map(|c| c.name().to_string()).collect(), labels: vec![], hidden_labels: vec![] }
+        Self {
+            group: GroupBy::Status.name().to_string(),
+            last_group: GroupBy::Status.name().to_string(),
+            folded: vec![],
+            columns: cols.iter().map(|c| c.name().to_string()).collect(),
+            labels: vec![],
+            hidden_labels: vec![],
+        }
     }
 }
 
@@ -73,7 +142,22 @@ impl View {
         if out.is_empty() { vec![Col::Key, Col::Summary] } else { out }
     }
 
-    fn rank(&self, label: &str) -> (usize, String) {
+    pub fn group_by(&self) -> GroupBy {
+        GroupBy::parse(&self.group).unwrap_or(GroupBy::Status)
+    }
+
+    /// Visible columns, minus the one the grouping already spells out.
+    pub fn shown_cols(&self) -> Vec<Col> {
+        let hide = self.group_by().col();
+        let v: Vec<Col> = self.cols().into_iter().filter(|c| Some(*c) != hide).collect();
+        if v.is_empty() { self.cols() } else { v }
+    }
+
+    pub fn is_folded(&self, group: &str) -> bool {
+        self.folded.iter().any(|g| g.to_lowercase() == group.to_lowercase())
+    }
+
+    pub fn rank(&self, label: &str) -> (usize, String) {
         let pos = self.labels.iter().position(|l| l.eq_ignore_ascii_case(label)).unwrap_or(usize::MAX);
         (pos, label.to_lowercase())
     }
@@ -210,6 +294,26 @@ mod tests {
         let l: Vec<String> = ["zeta", "Bug", "noise", "alpha", "URGENT"].iter().map(|s| s.to_string()).collect();
         let got: Vec<&str> = v.sorted_labels(&l).iter().map(|s| s.as_str()).collect();
         assert_eq!(got, ["URGENT", "Bug", "alpha", "zeta"]);
+    }
+
+    #[test]
+    fn grouping_hides_the_column_it_replaces() {
+        let v = View { columns: vec!["Key".into(), "Status".into(), "Summary".into()], ..Default::default() };
+        assert_eq!(v.group_by(), GroupBy::Status);
+        assert_eq!(v.shown_cols(), [Col::Key, Col::Summary]);
+        let v = View { group: "none".into(), ..v };
+        assert_eq!(v.group_by(), GroupBy::None);
+        assert_eq!(v.shown_cols(), [Col::Key, Col::Status, Col::Summary]);
+        // an old view.toml has no `group`: it gets the default
+        let old: View = toml::from_str("columns = [\"Key\"]").unwrap();
+        assert_eq!(old.group_by(), GroupBy::Status);
+    }
+
+    #[test]
+    fn folded_groups_ignore_case() {
+        let v = View { folded: vec!["érica lima".into()], ..Default::default() };
+        assert!(v.is_folded("Érica Lima"));
+        assert!(!v.is_folded("Backlog"));
     }
 
     #[test]
